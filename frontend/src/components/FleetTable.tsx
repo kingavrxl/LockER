@@ -15,7 +15,8 @@ import {
   Wifi,
   Battery,
   Radio,
-  Eye
+  Eye,
+  ShieldOff
 } from 'lucide-react';
 import { Driver, Device } from '../types';
 
@@ -24,6 +25,7 @@ interface FleetTableProps {
   devices: Record<number, Device>;
   theme: 'dark' | 'light';
   onToggleLock: (driver: Driver) => void;
+  onRevokeDeviceRights: (driver: Driver, device: Device) => void;
   onOpenEditModal: (driver: Driver) => void;
   onDeleteDriver: (driverId: number, name: string) => void;
   onOpenPaymentModal: (driver: Driver) => void;
@@ -38,6 +40,7 @@ export const FleetTable: React.FC<FleetTableProps> = ({
   devices,
   theme,
   onToggleLock,
+  onRevokeDeviceRights,
   onOpenEditModal,
   onDeleteDriver,
   onOpenPaymentModal,
@@ -208,6 +211,27 @@ export const FleetTable: React.FC<FleetTableProps> = ({
                           <div className="text-[10px] text-slate-500">
                             S/N : {dev?.serial_number || '-'}
                           </div>
+                          {dev && (
+                            <div className="pt-0.5">
+                              {dev.rights_revoked ? (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700/60 text-slate-300 border border-slate-600">
+                                  Droits révoqués
+                                </span>
+                              ) : dev.device_mode === 'DEVICE_OWNER' ? (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                  Device Owner (Verrouillé)
+                                </span>
+                              ) : dev.permissions_granted ? (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                                  Droits attribués (Admin seul)
+                                </span>
+                              ) : (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                  Permissions partielles
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </td>
 
@@ -328,6 +352,23 @@ export const FleetTable: React.FC<FleetTableProps> = ({
                               </>
                             )}
                           </button>
+
+                          {/* Bouton dédié par appareil : Révoquer les droits (Admin exclusif) */}
+                          {dev && (
+                            <button
+                              onClick={() => onRevokeDeviceRights(driver, dev)}
+                              disabled={Boolean(dev.rights_revoked) || loadingActionId === driver.id}
+                              title={dev.rights_revoked ? 'Droits déjà révoqués' : 'Révoquer exclusivement les droits LockER sur cet appareil'}
+                              className={`px-2.5 py-1.5 rounded-xl font-bold transition flex items-center gap-1 border ${
+                                dev.rights_revoked
+                                  ? 'bg-slate-800/40 border-slate-800 text-slate-500 cursor-not-allowed'
+                                  : 'bg-amber-500/15 hover:bg-amber-500/30 text-amber-300 border-amber-500/40'
+                              }`}
+                            >
+                              <ShieldOff className="w-3 h-3" />
+                              <span>{dev.rights_revoked ? 'Révoqués' : 'Révoquer droits'}</span>
+                            </button>
+                          )}
 
                           {/* Configurer */}
                           <button

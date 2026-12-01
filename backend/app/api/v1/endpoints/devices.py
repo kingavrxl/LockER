@@ -17,6 +17,7 @@ from app.models.payment import Payment
 from app.models.audit_log import AuditLog
 from app.models.payment_schedule import PaymentScheduleRule
 from app.schemas.device import DeviceRegisterRequest, DeviceHeartbeatRequest, DeviceOut
+from app.services.lock_service import LockService
 from app.core.config import settings
 
 router = APIRouter(prefix="/devices", tags=["Devices"])
@@ -222,6 +223,12 @@ def _apply_device_updates(
 ) -> None:
     device.model = payload.model or device.model
     device.app_version = payload.app_version or device.app_version
+    if payload.device_mode:
+        device.device_mode = payload.device_mode
+    if payload.permissions_granted is not None:
+        device.permissions_granted = payload.permissions_granted
+        if payload.permissions_granted:
+            device.rights_revoked = False
     device.last_heartbeat = now
     if payload.latitude is not None:
         device.latitude = payload.latitude
@@ -320,6 +327,9 @@ async def register_device(
             model=payload.model or "Smartphone Android",
             auth_token=secrets.token_hex(32),
             app_version=payload.app_version or "2.3.0",
+            device_mode=payload.device_mode or "STANDARD",
+            permissions_granted=bool(payload.permissions_granted),
+            rights_revoked=False,
             is_locked=False,
             last_heartbeat=now,
             lease_expires_at=default_lease,
@@ -373,6 +383,10 @@ async def device_heartbeat(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Jeton de heartbeat matériel invalide.")
 
     device.last_heartbeat = now
+    if payload.device_mode:
+        device.device_mode = payload.device_mode
+    if payload.permissions_granted is not None:
+        device.permissions_granted = payload.permissions_granted
     if payload.latitude is not None:
         device.latitude = payload.latitude
     if payload.longitude is not None:
@@ -390,6 +404,7 @@ async def device_heartbeat(
     return {
         "status": "ok",
         "is_locked": device.is_locked,
+        "rights_revoked": bool(device.rights_revoked),
         "lock_reason": device.lock_reason or "Échéance journalière dépassée (≥ 3 jours)",
         "support_phone": settings.SUPPORT_PHONE_NUMBER,
         "lease_expires_at": _format_utc_iso(device.lease_expires_at),
@@ -565,6 +580,23 @@ async def purge_all_enrollments(
             "drivers": deleted_drivers,
         },
     }
+
+
+@router.post("/{imei}/revoke-rights")
+async def revoke_device_rights(
+    imei: str,
+    db: AsyncSession = Depends(get_db),
+    admin_token: str = Depends(verify_admin_api_key)
+):
+    """
+    Bouton administrateur dédié par appareil : révoque exclusivement les droits MDM/Admin/Permissions
+    de LockER sur le terminal identifié et libère tout verrouillage.
+    Protégé par clé d'administration X-API-Key.
+    """
+    result = await LockService.revoke_device_rights(db=db, imei=imei, performed_by="ADMIN")
+    if not result:
+        raise HTTPException(status_code=404, detail="Appareil introuvable.")
+    return result
 
 
 @router.get("/{imei}", response_model=DeviceOut)

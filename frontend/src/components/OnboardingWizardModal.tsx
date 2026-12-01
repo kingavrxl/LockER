@@ -304,15 +304,15 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
 
       const map = L.map(mapContainerRef.current, {
         center: [lat, lon],
-        zoom: 14,
+        zoom: 16,
         zoomControl: true
       });
 
-      const tileUrl = 'https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}';
+      const tileUrl = 'https://mt1.google.com/vt?lyrs=m@221097413,traffic&hl=fr&x={x}&y={y}&z={z}';
 
       L.tileLayer(tileUrl, {
-        attribution: '&copy; Google Maps / Earth Satellite &copy; LockER MDM',
-        maxZoom: 20
+        attribution: '&copy; Google Maps &copy; LockER MDM',
+        maxZoom: 21
       }).addTo(map);
 
       const greenIcon = L.divIcon({
@@ -590,7 +590,7 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
                     </div>
                     <span className="text-[11px] font-mono font-semibold text-emerald-400 mt-2.5 flex items-center gap-1.5">
                       <Radio className="w-3.5 h-3.5 animate-pulse" />
-                      app-release.apk (v2.3.0)
+                      app-release.apk (v2.4.0)
                     </span>
                     {provisioningMeta?.apk_checksum_sha256_b64url && (
                       <span className={`text-[10px] font-mono mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>

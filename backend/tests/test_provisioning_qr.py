@@ -222,6 +222,21 @@ class ProvisioningQRTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(audit.status_code, 200)
                 self.assertEqual(audit.json()["metrics"]["total_devices"], 2)
 
+                # Révocation exclusive admin des droits d'un appareil (401 sans clé, 200 avec clé admin)
+                unauth_rev = await ac.post(f"/api/v1/devices/{d1['imei']}/revoke-rights")
+                self.assertEqual(unauth_rev.status_code, 401)
+                rev = await ac.post(f"/api/v1/devices/{d1['imei']}/revoke-rights", headers=headers)
+                self.assertEqual(rev.status_code, 200)
+                self.assertTrue(rev.json()["rights_revoked"])
+
+                hb_after_rev = await ac.post("/api/v1/devices/heartbeat", json={
+                    "imei": d1["imei"],
+                    "device_token": d1["auth_token"],
+                })
+                self.assertEqual(hb_after_rev.status_code, 200)
+                self.assertTrue(hb_after_rev.json()["rights_revoked"])
+                self.assertFalse(hb_after_rev.json()["is_locked"])
+
                 # Suppression conducteur 1 puis ré-enrôlement propre du même appareil
                 del_res = await ac.delete(f"/api/v1/drivers/{d1['driver_id']}", headers=headers)
                 self.assertEqual(del_res.status_code, 200)

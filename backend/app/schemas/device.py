@@ -14,6 +14,7 @@ class DeviceRegisterRequest(BaseModel):
     driver_phone: Optional[str] = None
     vehicle_plate: Optional[str] = None
     device_mode: Optional[str] = None
+    permissions_granted: Optional[bool] = None
     latitude: Optional[float] = None
     longitude: Optional[float] = None
     ip_address: Optional[str] = None
@@ -28,6 +29,8 @@ class DeviceHeartbeatRequest(BaseModel):
     android_id: Optional[str] = None
     serial_number: Optional[str] = None
     device_token: Optional[str] = None
+    device_mode: Optional[str] = None
+    permissions_granted: Optional[bool] = None
     battery_level: Optional[int] = None
     is_network_connected: Optional[bool] = True
     latitude: Optional[float] = None
@@ -53,6 +56,9 @@ class DeviceOut(BaseModel):
     wifi_ssid: Optional[str] = None
     battery_level: Optional[int] = None
     app_version: Optional[str] = None
+    device_mode: Optional[str] = "STANDARD"
+    permissions_granted: Optional[bool] = False
+    rights_revoked: Optional[bool] = False
     last_heartbeat: Optional[datetime] = None
     lease_expires_at: Optional[datetime] = None
     created_at: Optional[datetime] = None

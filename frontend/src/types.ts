@@ -31,6 +31,9 @@ export interface Device {
   wifi_ssid?: string;
   battery_level?: number;
   app_version?: string;
+  device_mode?: string;
+  permissions_granted?: boolean;
+  rights_revoked?: boolean;
   created_at?: string;
 }
 

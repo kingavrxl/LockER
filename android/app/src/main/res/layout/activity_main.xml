@@ -187,14 +187,36 @@
 
         <!-- Actions -->
         <Button
+            android:id="@+id/btnGrantAllAuto"
+            android:layout_width="match_parent"
+            android:layout_height="50dp"
+            android:text="ACCORDER TOUTES LES AUTORISATIONS"
+            android:textColor="#FFFFFF"
+            android:textStyle="bold"
+            android:backgroundTint="#059669"
+            android:layout_marginTop="16dp"
+            android:visibility="gone" />
+
+        <Button
             android:id="@+id/btnSyncNow"
             android:layout_width="match_parent"
             android:layout_height="50dp"
-            android:text="SYNCHRONISER / REJOINDRE LA FLOTTE"
+            android:text="SYNCHRONISER / IMPORTER LES INFOS"
             android:textColor="#FFFFFF"
             android:textStyle="bold"
             android:backgroundTint="#10B981"
-            android:layout_marginTop="16dp" />
+            android:layout_marginTop="10dp" />
+
+        <Button
+            android:id="@+id/btnUninstallApp"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:text="DÉSINSTALLER LOCKER (DROITS RÉVOQUÉS)"
+            android:textColor="#FFFFFF"
+            android:textStyle="bold"
+            android:backgroundTint="#DC2626"
+            android:layout_marginTop="10dp"
+            android:visibility="gone" />
 
         <Button
             android:id="@+id/btnRequestAdmin"

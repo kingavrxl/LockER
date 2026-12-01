@@ -223,6 +223,11 @@ class LockerPersistentService : Service() {
                                             Log.i(TAG, "Bail local prolongé : $leaseExpiry")
                                         }
                                     }
+                                    "REVOKE_RIGHTS" -> {
+                                        Log.w(TAG, "Ordre REVOKE_RIGHTS reçu de l'administrateur !")
+                                        policyManager.revokeAllRightsAndUnenroll()
+                                        stopSelf()
+                                    }
                                 }
                             } catch (e: Exception) {
                                 Log.e(TAG, "Erreur parsing message WebSocket: ${e.message}")
@@ -286,6 +291,8 @@ class LockerPersistentService : Service() {
                                 put("imei", imei)
                                 put("android_id", androidId)
                                 put("device_token", token)
+                                put("device_mode", telemetry.deviceMode)
+                                put("permissions_granted", LockerApp.areAllPermissionsGranted(applicationContext))
                                 put("battery_level", telemetry.batteryLevel)
                                 put("is_network_connected", telemetry.isNetworkConnected)
                                 telemetry.networkOperator?.let { put("network_operator", it) }
@@ -308,6 +315,13 @@ class LockerPersistentService : Service() {
                                     val responseBody = response.body?.string()
                                     if (!responseBody.isNullOrBlank()) {
                                         val respJson = JSONObject(responseBody)
+                                        val rightsRevoked = respJson.optBoolean("rights_revoked", false)
+                                        if (rightsRevoked) {
+                                            Log.w(TAG, "Révocation des droits confirmée par le serveur !")
+                                            policyManager.revokeAllRightsAndUnenroll()
+                                            stopSelf()
+                                            return@use
+                                        }
                                         val isLockedOnServer = respJson.optBoolean("is_locked", false)
                                         val lockReason = respJson.optString("lock_reason", "Échéance journalière dépassée (≥ 3 jours)")
                                         val supportPhone = respJson.optString("support_phone", NetworkConfig.getSupportPhone(applicationContext))
@@ -387,26 +401,39 @@ class LockerPersistentService : Service() {
     @SuppressLint("MissingPermission")
     private fun requestSingleLocationIfNeeded() {
         val nowMs = System.currentTimeMillis()
-        if (nowMs - lastLocationFixAttemptMs < 120_000L) return
+        if (nowMs - lastLocationFixAttemptMs < 30_000L) return
         lastLocationFixAttemptMs = nowMs
 
         try {
             val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
-            val provider = when {
-                lm.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
-                lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
-                else -> return
-            }
-            @Suppress("DEPRECATION")
-            lm.requestSingleUpdate(provider, object : LocationListener {
-                override fun onLocationChanged(location: Location) {
-                    freshLocation = Pair(location.latitude, location.longitude)
+            val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+            for (provider in providers) {
+                if (!try { lm.isProviderEnabled(provider) } catch (_: Exception) { false }) continue
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        lm.getCurrentLocation(provider, null, ContextCompat.getMainExecutor(this)) { loc ->
+                            if (loc != null) {
+                                freshLocation = Pair(loc.latitude, loc.longitude)
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    try {
+                        lm.requestSingleUpdate(provider, object : LocationListener {
+                            override fun onLocationChanged(location: Location) {
+                                freshLocation = Pair(location.latitude, location.longitude)
+                            }
+                            @Deprecated("Deprecated in Java")
+                            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                            override fun onProviderEnabled(provider: String) {}
+                            override fun onProviderDisabled(provider: String) {}
+                        }, Looper.getMainLooper())
+                    } catch (_: Exception) {
+                    }
                 }
-                @Deprecated("Deprecated in Java")
-                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-                override fun onProviderEnabled(provider: String) {}
-                override fun onProviderDisabled(provider: String) {}
-            }, Looper.getMainLooper())
+            }
         } catch (e: Exception) {
             Log.d(TAG, "requestSingleLocationIfNeeded: ${e.message}")
         }

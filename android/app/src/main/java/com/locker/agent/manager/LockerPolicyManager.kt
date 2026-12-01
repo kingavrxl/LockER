@@ -328,4 +328,81 @@ class LockerPolicyManager(private val context: Context) {
 
         Log.i(TAG, "Déverrouillage de l'appareil ordonné avec succès.")
     }
+
+    /**
+     * Révoque exclusivement sur ordre de l'administrateur tous les droits de LockER
+     * (Device Owner, Device Admin, restrictions et verrouillages) afin de libérer l'appareil.
+     */
+    fun revokeAllRightsAndUnenroll() {
+        val prefs = context.getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+        prefs.edit()
+            .putBoolean("admin_revocation_allowed", true)
+            .putBoolean("rights_locked", false)
+            .putBoolean("is_locked", false)
+            .putBoolean("server_removed", true)
+            .remove("device_auth_token")
+            .apply()
+
+        unlockDevice()
+
+        if (isDeviceOwner()) {
+            try {
+                val restrictions = arrayOf(
+                    UserManager.DISALLOW_FACTORY_RESET,
+                    UserManager.DISALLOW_SAFE_BOOT,
+                    UserManager.DISALLOW_UNINSTALL_APPS,
+                    UserManager.DISALLOW_ADD_USER,
+                    UserManager.DISALLOW_DEBUGGING_FEATURES,
+                    UserManager.DISALLOW_USB_FILE_TRANSFER
+                )
+                for (r in restrictions) {
+                    try {
+                        dpm.clearUserRestriction(adminComponent, r)
+                    } catch (_: Exception) {
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        dpm.setUserControlDisabledPackages(adminComponent, emptyList())
+                    } catch (_: Exception) {
+                    }
+                }
+                try {
+                    dpm.setLockTaskPackages(adminComponent, emptyArray())
+                } catch (_: Exception) {
+                }
+                @Suppress("DEPRECATION")
+                dpm.clearDeviceOwnerApp(context.packageName)
+                Log.i(TAG, "Device Owner libéré par l'administrateur.")
+            } catch (e: Exception) {
+                Log.e(TAG, "clearDeviceOwnerApp: ${e.message}", e)
+            }
+        } else if (isAdminActive()) {
+            try {
+                dpm.removeActiveAdmin(adminComponent)
+                Log.i(TAG, "Device Admin révoqué par l'administrateur.")
+            } catch (e: Exception) {
+                Log.e(TAG, "removeActiveAdmin: ${e.message}", e)
+            }
+        }
+
+        try {
+            val wm = androidx.work.WorkManager.getInstance(context.applicationContext)
+            wm.cancelUniqueWork("locker_offline_lease_check")
+            wm.cancelUniqueWork("locker_service_watchdog")
+            wm.cancelUniqueWork("locker_post_provisioning")
+        } catch (_: Exception) {
+        }
+
+        try {
+            context.stopService(Intent(context.applicationContext, com.locker.agent.service.LockerPersistentService::class.java))
+        } catch (_: Exception) {
+        }
+
+        val revokedBroadcast = Intent("com.locker.agent.ACTION_RIGHTS_REVOKED").apply {
+            setPackage(context.packageName)
+        }
+        context.sendBroadcast(revokedBroadcast)
+        Log.i(TAG, "Révocation complète des droits LockER terminée.")
+    }
 }

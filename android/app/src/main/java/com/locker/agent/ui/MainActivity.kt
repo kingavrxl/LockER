@@ -13,10 +13,12 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
@@ -27,8 +29,8 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.locker.agent.LockerApp
 import com.locker.agent.R
@@ -51,7 +53,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvBatteryStatus: TextView
     private lateinit var tvGpsCoords: TextView
     private lateinit var btnChangeServer: Button
+    private lateinit var btnGrantAllAuto: Button
     private lateinit var btnSyncNow: Button
+    private lateinit var btnUninstallApp: Button
     private lateinit var btnRequestAdmin: Button
     private lateinit var btnRequestOverlay: Button
     private lateinit var btnRequestPermissions: Button
@@ -63,16 +67,52 @@ class MainActivity : AppCompatActivity() {
 
     private var currentImei: String = ""
     private var serialDetected: String = ""
+    private var isGuidedFlowRunning: Boolean = false
+    private var guidedFlowStage: Int = 0
 
-    private val wsStatusReceiver = object : BroadcastReceiver() {
+    private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            refreshWsStatusLabel()
+            if (intent?.action == "com.locker.agent.ACTION_RIGHTS_REVOKED") {
+                refreshIdentifiers()
+                refreshReadinessChecklist()
+                Toast.makeText(
+                    this@MainActivity,
+                    "Droits révoqués par l'administrateur.",
+                    Toast.LENGTH_LONG
+                ).show()
+            } else {
+                refreshWsStatusLabel()
+            }
         }
     }
 
-    companion object {
-        private const val PERMISSION_REQ_CODE = 1001
-        private const val ADMIN_REQ_CODE = 1002
+    private val runtimePermsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        refreshIdentifiers()
+        requestActiveLocationFix()
+        if (isGuidedFlowRunning) {
+            advanceGuidedPermissionFlow(fromStage = 1)
+        }
+    }
+
+    private val bgLocationLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        refreshReadinessChecklist()
+        if (isGuidedFlowRunning) {
+            advanceGuidedPermissionFlow(fromStage = 2)
+        }
+    }
+
+    private val settingsStepLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        refreshIdentifiers()
+        refreshReadinessChecklist()
+        if (isGuidedFlowRunning) {
+            advanceGuidedPermissionFlow(fromStage = guidedFlowStage)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -102,19 +142,32 @@ class MainActivity : AppCompatActivity() {
         try {
             if (dpm.isDeviceOwnerApp(packageName)) {
                 policyManager.setupDeviceOwnerPolicies()
+                prefs.edit()
+                    .putBoolean("admin_revocation_allowed", false)
+                    .putBoolean("rights_locked", true)
+                    .apply()
             }
         } catch (e: Exception) {
             Log.w("MainActivity", "setupDeviceOwnerPolicies: ${e.message}")
         }
 
         LockerApp.scheduleBackgroundWorkers(this)
-        requestMissingRuntimePermissions()
         setupListeners()
         refreshIdentifiers()
+        requestActiveLocationFix()
 
-        // Lancement propre de la synchronisation et du service permanent
-        syncWithCloud(reconnectWs = false)
-        LockerPersistentService.start(this)
+        // Demander automatiquement toutes les autorisations lors de l'installation / import initial
+        val revokedByAdmin = prefs.getBoolean("admin_revocation_allowed", false)
+        val initialFlowDone = prefs.getBoolean("initial_permissions_prompted", false)
+        if (!revokedByAdmin && !LockerApp.areAllPermissionsGranted(this) && !initialFlowDone) {
+            prefs.edit().putBoolean("initial_permissions_prompted", true).apply()
+            startGuidedPermissionFlow()
+        } else {
+            syncWithCloud(reconnectWs = false)
+            if (!revokedByAdmin) {
+                LockerPersistentService.start(this)
+            }
+        }
         updateLiveGps()
     }
 
@@ -123,25 +176,44 @@ class MainActivity : AppCompatActivity() {
         setIntent(intent)
         if (handleDeepLink(intent)) {
             refreshIdentifiers()
-            syncWithCloud(reconnectWs = true)
+            val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+            prefs.edit()
+                .putBoolean("admin_revocation_allowed", false)
+                .putBoolean("server_removed", false)
+                .apply()
+            if (!LockerApp.areAllPermissionsGranted(this)) {
+                startGuidedPermissionFlow()
+            } else {
+                syncWithCloud(reconnectWs = true)
+            }
         }
     }
 
     override fun onResume() {
         super.onResume()
-        val filter = IntentFilter(LockerPersistentService.ACTION_STATUS_UPDATED)
-        ContextCompat.registerReceiver(this, wsStatusReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        val filter = IntentFilter().apply {
+            addAction(LockerPersistentService.ACTION_STATUS_UPDATED)
+            addAction("com.locker.agent.ACTION_RIGHTS_REVOKED")
+        }
+        ContextCompat.registerReceiver(this, statusReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         refreshIdentifiers()
         refreshReadinessChecklist()
         refreshWsStatusLabel()
+        requestActiveLocationFix()
         updateLiveGps()
-        syncWithCloud(reconnectWs = false)
+        if (!isGuidedFlowRunning) {
+            val revokedByAdmin = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+                .getBoolean("admin_revocation_allowed", false)
+            if (!revokedByAdmin) {
+                syncWithCloud(reconnectWs = false)
+            }
+        }
     }
 
     override fun onPause() {
         super.onPause()
         try {
-            unregisterReceiver(wsStatusReceiver)
+            unregisterReceiver(statusReceiver)
         } catch (_: Exception) {
         }
     }
@@ -174,7 +246,9 @@ class MainActivity : AppCompatActivity() {
         tvBatteryStatus = findViewById(R.id.tvBatteryStatus)
         tvGpsCoords = findViewById(R.id.tvGpsCoords)
         btnChangeServer = findViewById(R.id.btnChangeServer)
+        btnGrantAllAuto = findViewById(R.id.btnGrantAllAuto)
         btnSyncNow = findViewById(R.id.btnSyncNow)
+        btnUninstallApp = findViewById(R.id.btnUninstallApp)
         btnRequestAdmin = findViewById(R.id.btnRequestAdmin)
         btnRequestOverlay = findViewById(R.id.btnRequestOverlay)
         btnRequestPermissions = findViewById(R.id.btnRequestPermissions)
@@ -187,74 +261,185 @@ class MainActivity : AppCompatActivity() {
     private fun setupListeners() {
         btnChangeServer.setOnClickListener { showServerConfigDialog() }
 
+        btnGrantAllAuto.setOnClickListener {
+            getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("admin_revocation_allowed", false)
+                .apply()
+            startGuidedPermissionFlow()
+        }
+
         btnSyncNow.setOnClickListener {
             getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean("server_removed", false)
+                .putBoolean("admin_revocation_allowed", false)
                 .apply()
             refreshIdentifiers()
-            syncWithCloud(reconnectWs = true)
-            Toast.makeText(this, "Synchronisation lancée...", Toast.LENGTH_SHORT).show()
+            requestActiveLocationFix()
+            if (!LockerApp.areAllPermissionsGranted(this)) {
+                startGuidedPermissionFlow()
+            } else {
+                syncWithCloud(reconnectWs = true)
+            }
+            Toast.makeText(this, "Importation & synchronisation lancées...", Toast.LENGTH_SHORT).show()
+        }
+
+        btnUninstallApp.setOnClickListener {
+            try {
+                val delIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName"))
+                startActivity(delIntent)
+            } catch (e: Exception) {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            }
         }
 
         btnRequestAdmin.setOnClickListener {
-            try {
-                val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
-                    putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
-                    putExtra(
-                        DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                        "Requis pour protéger l'application contre la désinstallation et permettre le verrouillage à distance LockER."
-                    )
-                }
-                startActivityForResult(intent, ADMIN_REQ_CODE)
-            } catch (e: Exception) {
-                Toast.makeText(this, "Impossible d'ouvrir Admin Appareil : ${e.message}", Toast.LENGTH_SHORT).show()
-            }
+            launchAdminPrompt(guided = false)
         }
 
         btnRequestOverlay.setOnClickListener {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    val intent = Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:$packageName")
-                    )
-                    startActivity(intent)
-                }
-            } catch (e: Exception) {
-                Toast.makeText(this, "Ouvrez Paramètres > Applications > Superposition pour LockER.", Toast.LENGTH_LONG).show()
-            }
+            launchOverlayPrompt(guided = false)
         }
 
         btnRequestPermissions.setOnClickListener {
-            requestMissingRuntimePermissions(force = true)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val missing = getMissingRuntimePermissions()
+            if (missing.isNotEmpty()) {
+                runtimePermsLauncher.launch(missing.toTypedArray())
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED
+            ) {
+                bgLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+            }
+        }
+
+        btnRequestBattery.setOnClickListener {
+            launchBatteryPrompt(guided = false)
+        }
+    }
+
+    private fun startGuidedPermissionFlow() {
+        isGuidedFlowRunning = true
+        guidedFlowStage = 0
+        advanceGuidedPermissionFlow(fromStage = 0)
+    }
+
+    private fun advanceGuidedPermissionFlow(fromStage: Int) {
+        if (!isGuidedFlowRunning) return
+
+        // Étape 1 : Permissions runtime (Téléphone, GPS fin, Notifications)
+        if (fromStage < 1) {
+            val missing = getMissingRuntimePermissions()
+            if (missing.isNotEmpty()) {
+                guidedFlowStage = 1
+                runtimePermsLauncher.launch(missing.toTypedArray())
+                return
+            }
+        }
+
+        // Étape 2 : Localisation en arrière-plan (Android 10+)
+        if (fromStage < 2 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val hasBg = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+            if (hasFine && !hasBg) {
+                guidedFlowStage = 2
+                bgLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                return
+            }
+        }
+
+        // Étape 3 : Admin Appareil (anti-désinstallation & verrouillage)
+        if (fromStage < 3 && !LockerApp.isDeviceOwner(this) && !LockerApp.isAdminActive(this)) {
+            guidedFlowStage = 3
+            launchAdminPrompt(guided = true)
+            return
+        }
+
+        // Étape 4 : Superposition d'écran (SYSTEM_ALERT_WINDOW)
+        if (fromStage < 4 && !LockerApp.isDeviceOwner(this) && !LockOverlayManager.canDrawOverlays(this)) {
+            guidedFlowStage = 4
+            launchOverlayPrompt(guided = true)
+            return
+        }
+
+        // Étape 5 : Plein écran (Android 14+)
+        if (fromStage < 5 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !LockerApp.isDeviceOwner(this)) {
+            val nm = getSystemService(NotificationManager::class.java)
+            if (nm != null && !nm.canUseFullScreenIntent()) {
+                guidedFlowStage = 5
                 try {
-                    val nm = getSystemService(NotificationManager::class.java)
-                    if (nm != null && !nm.canUseFullScreenIntent()) {
-                        startActivity(
-                            Intent(
-                                Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
-                                Uri.parse("package:$packageName")
-                            )
-                        )
-                    }
+                    settingsStepLauncher.launch(
+                        Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:$packageName"))
+                    )
+                    return
                 } catch (_: Exception) {
                 }
             }
         }
 
-        btnRequestBattery.setOnClickListener {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                        data = Uri.parse("package:$packageName")
-                    }
-                    startActivity(intent)
-                }
-            } catch (e: Exception) {
-                Toast.makeText(this, "Désactivez l'économie de batterie pour LockER dans les Paramètres.", Toast.LENGTH_LONG).show()
+        // Étape 6 : Batterie sans restriction
+        if (fromStage < 6 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null && !pm.isIgnoringBatteryOptimizations(packageName)) {
+                guidedFlowStage = 6
+                launchBatteryPrompt(guided = true)
+                return
             }
+        }
+
+        // Fin du flux : verrouiller les droits localement et importer toutes les données
+        isGuidedFlowRunning = false
+        guidedFlowStage = 0
+        if (LockerApp.areAllPermissionsGranted(this)) {
+            getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("rights_locked", true)
+                .putBoolean("admin_revocation_allowed", false)
+                .apply()
+        }
+        refreshReadinessChecklist()
+        requestActiveLocationFix()
+        syncWithCloud(reconnectWs = true)
+    }
+
+    private fun launchAdminPrompt(guided: Boolean) {
+        try {
+            val intent = Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+                putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent)
+                putExtra(
+                    DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                    "Requis pour protéger l'application contre toute suppression non autorisée. Une fois activé, seul l'administrateur LockER peut révoquer ces droits."
+                )
+            }
+            settingsStepLauncher.launch(intent)
+        } catch (e: Exception) {
+            if (guided) advanceGuidedPermissionFlow(fromStage = 3)
+        }
+    }
+
+    private fun launchOverlayPrompt(guided: Boolean) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                settingsStepLauncher.launch(intent)
+            } else if (guided) {
+                advanceGuidedPermissionFlow(fromStage = 4)
+            }
+        } catch (e: Exception) {
+            if (guided) advanceGuidedPermissionFlow(fromStage = 4)
+        }
+    }
+
+    private fun launchBatteryPrompt(guided: Boolean) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+                settingsStepLauncher.launch(intent)
+            } else if (guided) {
+                advanceGuidedPermissionFlow(fromStage = 6)
+            }
+        } catch (e: Exception) {
+            if (guided) advanceGuidedPermissionFlow(fromStage = 6)
         }
     }
 
@@ -338,30 +523,14 @@ class MainActivity : AppCompatActivity() {
         return needed
     }
 
-    private fun requestMissingRuntimePermissions(force: Boolean = false) {
-        val needed = getMissingRuntimePermissions()
-        if (needed.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, needed.toTypedArray(), PERMISSION_REQ_CODE)
-        } else if (force && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(
-                    this,
-                    arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION),
-                    PERMISSION_REQ_CODE
-                )
-            }
-        }
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        refreshIdentifiers()
-        refreshReadinessChecklist()
-        updateLiveGps()
-    }
-
     private fun refreshWsStatusLabel() {
         val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+        val revokedByAdmin = prefs.getBoolean("admin_revocation_allowed", false)
+        if (revokedByAdmin) {
+            tvFcmToken.text = "● Push Cloud : Droits révoqués par l'administrateur"
+            tvFcmToken.setTextColor(Color.parseColor("#94A3B8"))
+            return
+        }
         val wsConnected = prefs.getBoolean("ws_connected", false)
         if (wsConnected) {
             tvFcmToken.text = "● Push Cloud : WebSocket Temps Réel ACTIF (<50ms)"
@@ -373,6 +542,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshReadinessChecklist() {
+        val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+        val revokedByAdmin = prefs.getBoolean("admin_revocation_allowed", false)
         val isDeviceOwner = LockerApp.isDeviceOwner(this)
         val isAdminActive = LockerApp.isAdminActive(this)
         val hasOverlay = LockOverlayManager.canDrawOverlays(this)
@@ -384,12 +555,26 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
+        if (revokedByAdmin && !isDeviceOwner && !isAdminActive) {
+            tvAdminStatus.text = "🔓 Droits révoqués par l'administrateur (Désinstallation libre)"
+            tvAdminStatus.setTextColor(Color.parseColor("#F59E0B"))
+            btnUninstallApp.visibility = View.VISIBLE
+            btnGrantAllAuto.visibility = View.GONE
+            btnRequestAdmin.visibility = View.GONE
+            btnRequestOverlay.visibility = View.GONE
+            btnRequestPermissions.visibility = View.GONE
+            btnRequestBattery.visibility = View.GONE
+            return
+        }
+
+        btnUninstallApp.visibility = View.GONE
+
         if (isDeviceOwner) {
-            tvAdminStatus.text = "● Droits MDM : Device Owner ACTIF (Protection maximale)"
+            tvAdminStatus.text = "● Droits MDM : Device Owner ACTIF (Seul l'admin peut révoquer)"
             tvAdminStatus.setTextColor(Color.parseColor("#10B981"))
             btnRequestAdmin.visibility = View.GONE
         } else if (isAdminActive) {
-            tvAdminStatus.text = "● Droits MDM : Admin Appareil ACTIF (Anti-désinstallation)"
+            tvAdminStatus.text = "● Droits MDM : Admin ACTIF (Seul l'admin peut révoquer)"
             tvAdminStatus.setTextColor(Color.parseColor("#10B981"))
             btnRequestAdmin.visibility = View.GONE
         } else {
@@ -419,6 +604,55 @@ class MainActivity : AppCompatActivity() {
             tvBatteryStatus.setTextColor(Color.parseColor("#F59E0B"))
             btnRequestBattery.visibility = View.VISIBLE
         }
+
+        val allGranted = LockerApp.areAllPermissionsGranted(this)
+        btnGrantAllAuto.visibility = if (allGranted) View.GONE else View.VISIBLE
+        if (allGranted) {
+            prefs.edit()
+                .putBoolean("rights_locked", true)
+                .putBoolean("admin_revocation_allowed", false)
+                .apply()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun requestActiveLocationFix() {
+        try {
+            val hasLoc = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            if (!hasLoc) return
+
+            val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+            for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
+                if (!try { lm.isProviderEnabled(provider) } catch (_: Exception) { false }) continue
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    lm.getCurrentLocation(provider, null, ContextCompat.getMainExecutor(this)) { loc ->
+                        if (loc != null) {
+                            displayLocation(loc)
+                            syncWithCloud(reconnectWs = false)
+                        }
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    lm.requestSingleUpdate(provider, object : LocationListener {
+                        override fun onLocationChanged(location: Location) {
+                            displayLocation(location)
+                            syncWithCloud(reconnectWs = false)
+                        }
+                        @Deprecated("Deprecated in Java")
+                        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                        override fun onProviderEnabled(provider: String) {}
+                        override fun onProviderDisabled(provider: String) {}
+                    }, Looper.getMainLooper())
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun displayLocation(loc: Location) {
+        tvGpsCoords.text = "🛰️ GPS Matériel : ${String.format("%.5f", loc.latitude)}° N, ${String.format("%.5f", loc.longitude)}° E"
+        tvGpsCoords.setTextColor(Color.parseColor("#10B981"))
     }
 
     @SuppressLint("MissingPermission")
@@ -434,10 +668,9 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (loc != null) {
-                tvGpsCoords.text = "🛰️ GPS Matériel : ${String.format("%.5f", loc.latitude)}° N, ${String.format("%.5f", loc.longitude)}° E"
-                tvGpsCoords.setTextColor(Color.parseColor("#10B981"))
+                displayLocation(loc)
             } else {
-                tvGpsCoords.text = "🛰️ GPS Matériel : En attente du signal satellite..."
+                tvGpsCoords.text = "🛰️ GPS Matériel : Recherche du signal satellite..."
                 tvGpsCoords.setTextColor(Color.parseColor("#F59E0B"))
             }
         } catch (_: Exception) {
@@ -468,13 +701,21 @@ class MainActivity : AppCompatActivity() {
 
         Thread {
             val outcome = LockerApp.registerDeviceSync(this)
-            if (outcome.success && reconnectWs) {
-                LockerPersistentService.reconnect(this)
-            } else if (outcome.success) {
-                LockerPersistentService.start(this)
+            val revoked = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+                .getBoolean("admin_revocation_allowed", false)
+            if (outcome.success && !revoked) {
+                if (reconnectWs) {
+                    LockerPersistentService.reconnect(this)
+                } else {
+                    LockerPersistentService.start(this)
+                }
             }
             runOnUiThread {
-                if (outcome.success) {
+                if (revoked) {
+                    tvCloudStatus.text = "🔓 Droits révoqués par l'administrateur"
+                    tvCloudStatus.setTextColor(Color.parseColor("#F59E0B"))
+                    refreshReadinessChecklist()
+                } else if (outcome.success) {
                     currentImei = outcome.imei.ifBlank { currentImei }
                     tvImei.text = "Identifiant / IMEI : $currentImei"
                     tvCloudStatus.text = "● Connecté au Serveur Cloud LockER"

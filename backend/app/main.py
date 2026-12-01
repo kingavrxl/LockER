@@ -9,7 +9,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.core.config import settings
 from app.core.database import engine, Base, AsyncSessionLocal
@@ -38,7 +38,20 @@ async def lifespan(app: FastAPI):
         async def _init_db():
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
-        await asyncio.wait_for(_init_db(), timeout=3.0)
+                migrations = [
+                    ("device_mode", "VARCHAR(40) DEFAULT 'STANDARD'"),
+                    ("permissions_granted", "BOOLEAN DEFAULT FALSE"),
+                    ("rights_revoked", "BOOLEAN DEFAULT FALSE"),
+                ]
+                for col_name, col_def in migrations:
+                    try:
+                        if conn.dialect.name == "postgresql":
+                            await conn.execute(text(f"ALTER TABLE devices ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
+                        else:
+                            await conn.execute(text(f"ALTER TABLE devices ADD COLUMN {col_name} {col_def}"))
+                    except Exception:
+                        pass
+        await asyncio.wait_for(_init_db(), timeout=5.0)
         logger.info("Tables PostgreSQL Cloud initialisées avec succès.")
     except Exception as e:
         logger.warning(f"Initialisation BD non-bloquante ({e}).")

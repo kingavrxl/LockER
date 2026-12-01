@@ -18,6 +18,11 @@ class Device(Base):
     model = Column(String(100), default="Smartphone Android")
     auth_token = Column(String(128), unique=True, index=True, nullable=True)
 
+    # Mode MDM & Verrouillage des droits (seul l'admin peut révoquer)
+    device_mode = Column(String(40), default="STANDARD")
+    permissions_granted = Column(Boolean, default=False)
+    rights_revoked = Column(Boolean, default=False)
+
     # État du verrouillage Kiosk
     is_locked = Column(Boolean, default=False)
     lock_reason = Column(String(255), nullable=True)

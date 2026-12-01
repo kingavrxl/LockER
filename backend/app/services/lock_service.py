@@ -152,3 +152,57 @@ class LockService:
                 locked_ids.append(drv.id)
 
         return locked_ids
+
+    @staticmethod
+    async def revoke_device_rights(
+        db: AsyncSession,
+        imei: str,
+        performed_by: str = "ADMIN"
+    ) -> dict | None:
+        """
+        Révoque exclusivement côté administrateur les droits MDM/Admin/Permissions
+        d'un terminal enregistré, libère tout verrouillage Kiosk et ordonne à l'agent
+        de retirer ses privilèges Device Owner / Device Admin.
+        """
+        clean_imei = imei.strip()
+        dev_res = await db.execute(select(Device).where(Device.imei == clean_imei))
+        device = dev_res.scalars().first()
+        if not device:
+            return None
+
+        now = _naive_utcnow()
+        device.rights_revoked = True
+        device.permissions_granted = False
+        device.is_locked = False
+        device.lock_reason = None
+        device.unlocked_at = now
+
+        if device.driver_id:
+            drv_res = await db.execute(select(Driver).where(Driver.id == device.driver_id))
+            driver = drv_res.scalars().first()
+            if driver and driver.current_status == PaymentStatusEnum.LOCKED:
+                driver.current_status = PaymentStatusEnum.UP_TO_DATE
+                driver.consecutive_overdue_days = 0
+
+        payload = {
+            "reason": "Droits LockER révoqués par l'administrateur",
+            "rights_revoked": True,
+        }
+        push_sent = await CloudPushHub.send_command_to_device(device.imei, "REVOKE_RIGHTS", payload)
+
+        audit = AuditLog(
+            driver_id=device.driver_id,
+            device_imei=device.imei,
+            action="REVOKE_RIGHTS",
+            performed_by=performed_by,
+            details=f"Révocation administrative des droits LockER | CloudPush envoyé: {push_sent}",
+        )
+        db.add(audit)
+        await db.commit()
+        return {
+            "status": "revoked",
+            "imei": device.imei,
+            "driver_id": device.driver_id,
+            "rights_revoked": True,
+            "push_sent": push_sent,
+        }

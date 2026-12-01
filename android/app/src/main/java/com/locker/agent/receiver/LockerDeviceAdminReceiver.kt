@@ -30,6 +30,11 @@ class LockerDeviceAdminReceiver : DeviceAdminReceiver() {
     override fun onEnabled(context: Context, intent: Intent) {
         super.onEnabled(context, intent)
         Log.i(TAG, "Locker Device Admin activé avec succès.")
+        context.getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("admin_revocation_allowed", false)
+            .putBoolean("rights_locked", true)
+            .apply()
         val policyManager = LockerPolicyManager(context)
         if (policyManager.isDeviceOwner()) {
             policyManager.setupDeviceOwnerPolicies()
@@ -71,13 +76,24 @@ class LockerDeviceAdminReceiver : DeviceAdminReceiver() {
 
     override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
         val prefs = context.getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
-        val isLocked = prefs.getBoolean("is_locked", false)
-        if (isLocked) {
-            val reason = prefs.getString("lock_reason", "Échéance journalière dépassée") ?: "Échéance dépassée"
-            LockerPolicyManager(context).lockDevice(reason, NetworkConfig.getSupportPhone(context))
-            return "Verrouillage LockER actif : régularisez votre paiement avant de modifier les droits."
+        val allowedByAdmin = prefs.getBoolean("admin_revocation_allowed", false)
+        if (allowedByAdmin) {
+            return "Révocation autorisée par l'administrateur LockER."
         }
-        return "La désactivation de LockER interrompt la protection antivol de votre appareil."
+
+        // Bloquer toute tentative locale de révocation tant que l'admin n'a pas cliqué sur "Révoquer droits"
+        try {
+            val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as android.app.admin.DevicePolicyManager
+            if (dpm.isAdminActive(getComponentName(context))) {
+                dpm.lockNow()
+            }
+        } catch (_: Exception) {
+        }
+        LockerPolicyManager(context).lockDevice(
+            "Révocation refusée : seul l'administrateur LockER peut révoquer les droits de cet appareil.",
+            NetworkConfig.getSupportPhone(context)
+        )
+        return "⛔ Action refusée : seul l'administrateur LockER peut révoquer ces droits depuis la plateforme."
     }
 
     override fun onDisabled(context: Context, intent: Intent) {

@@ -186,6 +186,35 @@ export function App() {
     }
   };
 
+  // Révoquer exclusivement les droits LockER d'un appareil enregistré
+  const handleRevokeDeviceRights = async (driver: Driver, device: Device) => {
+    if (
+      !confirm(
+        `Révoquer les droits LockER sur l'appareil ${device.model} (${device.imei}) de ${driver.full_name} ?\n\nSeul l'administrateur peut effectuer cette opération. L'appareil sera débloqué et ses droits Device Admin / Device Owner seront retirés pour permettre la désinstallation.`
+      )
+    ) {
+      return;
+    }
+
+    setLoadingActionId(driver.id);
+    const cleanUrl = apiUrl.replace(/\/$/, '');
+    try {
+      const res = await secureFetch(`${cleanUrl}/api/v1/devices/${encodeURIComponent(device.imei)}/revoke-rights`, {
+        method: 'POST'
+      });
+      if (res.ok) {
+        showToast(`🔓 Droits révoqués pour ${device.model} (${device.imei}).`, 'info');
+        fetchData();
+      } else {
+        showToast("Impossible de révoquer les droits de cet appareil.", 'error');
+      }
+    } catch {
+      showToast("Erreur réseau lors de la révocation des droits.", 'error');
+    } finally {
+      setLoadingActionId(null);
+    }
+  };
+
   // Enregistrer modification conducteur
   const handleSaveDriverConfig = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -403,6 +432,7 @@ export function App() {
                 devices={devices}
                 theme={theme}
                 onToggleLock={handleToggleLock}
+                onRevokeDeviceRights={handleRevokeDeviceRights}
                 onOpenEditModal={(driver) => {
                   setEditingDriver(driver);
                   setEditForm({
@@ -459,6 +489,7 @@ export function App() {
               devices={devices}
               theme={theme}
               onToggleLock={handleToggleLock}
+              onRevokeDeviceRights={handleRevokeDeviceRights}
               onOpenEditModal={(driver) => {
                 setEditingDriver(driver);
                 setEditForm({
@@ -560,6 +591,7 @@ export function App() {
               devices={devices}
               theme={theme}
               onToggleLock={handleToggleLock}
+              onRevokeDeviceRights={handleRevokeDeviceRights}
               onOpenEditModal={(driver) => setEditingDriver(driver)}
               onDeleteDriver={handleDeleteDriver}
               onOpenPaymentModal={(driver) => {

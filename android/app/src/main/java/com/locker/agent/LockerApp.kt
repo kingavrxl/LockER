@@ -58,7 +58,7 @@ class LockerApp : Application() {
 
     companion object {
         private const val TAG = "LockerApp"
-        const val APP_VERSION = "2.3.0"
+        const val APP_VERSION = "2.4.0"
         private val syncLock = Any()
 
         private val httpClient = OkHttpClient.Builder()
@@ -127,6 +127,28 @@ class LockerApp : Application() {
                 isAdminActive(context) -> "DEVICE_ADMIN"
                 else -> "STANDARD"
             }
+        }
+
+        fun areAllPermissionsGranted(context: Context): Boolean {
+            val isDo = isDeviceOwner(context)
+            if (!isDo && !isAdminActive(context)) return false
+            if (!isDo && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !android.provider.Settings.canDrawOverlays(context)) {
+                return false
+            }
+            val required = mutableListOf(
+                android.Manifest.permission.READ_PHONE_STATE,
+                android.Manifest.permission.CALL_PHONE,
+                android.Manifest.permission.ACCESS_FINE_LOCATION
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                required.add(android.Manifest.permission.POST_NOTIFICATIONS)
+            }
+            for (perm in required) {
+                if (androidx.core.content.ContextCompat.checkSelfPermission(context, perm) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    return false
+                }
+            }
+            return true
         }
 
         @SuppressLint("HardwareIds")
@@ -334,6 +356,7 @@ class LockerApp : Application() {
                         put("device_token", existingToken)
                         put("app_version", APP_VERSION)
                         put("device_mode", telemetry.deviceMode)
+                        put("permissions_granted", areAllPermissionsGranted(appCtx))
                         put("battery_level", telemetry.batteryLevel)
                         telemetry.networkOperator?.let { put("network_operator", it) }
                         telemetry.wifiSsid?.let { put("wifi_ssid", it) }
@@ -355,6 +378,7 @@ class LockerApp : Application() {
                             val returnedImei = respObj.optString("imei", imei)
                             val returnedToken = respObj.optString("auth_token", existingToken)
                             val isLocked = respObj.optBoolean("is_locked", false)
+                            val rightsRevoked = respObj.optBoolean("rights_revoked", false)
                             val lockReason = respObj.optString("lock_reason", "Échéance journalière dépassée")
 
                             prefs.edit()
@@ -363,7 +387,9 @@ class LockerApp : Application() {
                                 .putBoolean("server_removed", false)
                                 .apply()
 
-                            if (isLocked) {
+                            if (rightsRevoked) {
+                                LockerPolicyManager(appCtx).revokeAllRightsAndUnenroll()
+                            } else if (isLocked) {
                                 LockerPolicyManager(appCtx).lockDevice(
                                     lockReason,
                                     NetworkConfig.getSupportPhone(appCtx)
