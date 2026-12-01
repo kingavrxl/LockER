@@ -14,7 +14,10 @@ import {
   Check,
   Download,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  QrCode,
+  Usb,
+  ExternalLink
 } from 'lucide-react';
 import L from 'leaflet';
 import { Device } from '../types';
@@ -44,10 +47,11 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
 }) => {
   const isDark = theme === 'dark';
 
-  // Step 1: Scan QR (7-tap boot provisioning) & Wait real connection
+  // Step 1: Universal Enrollment (Direct / 7-tap / ADB) & Wait real connection
   // Step 2: Import IMEI & all addresses
   // Step 3: Live GPS map & Itinerary calculation
   const [currentStep, setCurrentStep] = useState<1 | 2 | 3>(1);
+  const [enrollMode, setEnrollMode] = useState<'direct' | 'enterprise7tap' | 'adb'>('direct');
   const [isStep1Validated, setIsStep1Validated] = useState(false);
   const [isStep2Validated, setIsStep2Validated] = useState(false);
   const [isStep3Validated, setIsStep3Validated] = useState(false);
@@ -62,11 +66,15 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
   const [qrFallback, setQrFallback] = useState(false);
   const [provisioningMeta, setProvisioningMeta] = useState<ProvisioningPayloadMeta | null>(null);
   const [copiedPayload, setCopiedPayload] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedAdb, setCopiedAdb] = useState(false);
   const [qrCacheBust] = useState(() => Date.now());
 
   // Simulated or captured paired data
   const [pairedDevice, setPairedDevice] = useState<any>(null);
-  const baselineHeartbeatsRef = useRef<Record<string, string> | null>(null);
+  const [recentDevices, setRecentDevices] = useState<Device[]>([]);
+  const baselineImeisRef = useRef<Set<string> | null>(null);
+  const modalOpenedAtRef = useRef<number>(Date.now());
 
   // Default driver values for simulation
   const driverName = 'Chauffeur Enrôlé';
@@ -87,7 +95,8 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
   // Reset modal baseline when opened/closed
   useEffect(() => {
     if (isOpen) {
-      baselineHeartbeatsRef.current = null;
+      baselineImeisRef.current = null;
+      modalOpenedAtRef.current = Date.now();
       setQrFallback(false);
     } else {
       setCurrentStep(1);
@@ -95,8 +104,9 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
       setIsStep2Validated(false);
       setIsStep3Validated(false);
       setPairedDevice(null);
+      setRecentDevices([]);
       setRouteCalculated(false);
-      baselineHeartbeatsRef.current = null;
+      baselineImeisRef.current = null;
     }
   }, [isOpen]);
 
@@ -114,6 +124,10 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
     }
     return params.toString();
   }, [cleanApiUrl, wifiSsid, wifiPassword, wifiSecurity]);
+
+  const installPageUrl = `${cleanApiUrl}/install?server_url=${encodeURIComponent(cleanApiUrl)}`;
+  const directApkUrl = `${cleanApiUrl}/download/app-release.apk`;
+  const directInstallQrUrl = `${cleanApiUrl}/api/v1/provisioning/install-qr.png?server_url=${encodeURIComponent(cleanApiUrl)}`;
 
   const qrImageUrl = qrFallback
     ? `/enrollment_qr.png?v=${qrCacheBust}`
@@ -139,7 +153,7 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
     };
   }, [isOpen, currentStep, cleanApiUrl, provisioningQuery]);
 
-  // Step 1: Listen for real device handshake by polling backend
+  // Step 1: Listen for real new device enrollment by polling backend
   useEffect(() => {
     if (!isOpen || currentStep !== 1 || isStep1Validated) return;
 
@@ -151,21 +165,23 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
         const res = await secureFetch(`${cleanApiUrl}/api/v1/devices`);
         if (res.ok && isSubscribed) {
           const list: Device[] = await res.json();
-          if (baselineHeartbeatsRef.current === null) {
-            const initialMap: Record<string, string> = {};
-            list.forEach((dev) => {
-              initialMap[dev.imei] = dev.last_heartbeat || dev.created_at || '';
-            });
-            baselineHeartbeatsRef.current = initialMap;
+          setRecentDevices(list.slice(0, 5));
+
+          if (baselineImeisRef.current === null) {
+            baselineImeisRef.current = new Set(list.map((d) => d.imei));
             return;
           }
 
-          const baseline = baselineHeartbeatsRef.current;
+          const baseline = baselineImeisRef.current;
           const newlyConnected = list.find((dev) => {
-            const prev = baseline[dev.imei];
-            const current = dev.last_heartbeat || dev.created_at || '';
-            if (prev === undefined) return true;
-            return Boolean(current && prev && current !== prev);
+            if (!baseline.has(dev.imei)) return true;
+            if (dev.created_at) {
+              const createdMs = Date.parse(dev.created_at.endsWith('Z') ? dev.created_at : `${dev.created_at}Z`);
+              if (!Number.isNaN(createdMs) && createdMs >= modalOpenedAtRef.current - 5000) {
+                return true;
+              }
+            }
+            return false;
           });
 
           if (newlyConnected && isSubscribed) {
@@ -197,6 +213,26 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
       await navigator.clipboard.writeText(provisioningMeta.payload_json);
       setCopiedPayload(true);
       setTimeout(() => setCopiedPayload(false), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleCopyInstallLink = async () => {
+    try {
+      await navigator.clipboard.writeText(installPageUrl);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleCopyAdbCmd = async () => {
+    try {
+      await navigator.clipboard.writeText(`.\\scripts\\enroll_adb.ps1 -ServerUrl "${cleanApiUrl}"`);
+      setCopiedAdb(true);
+      setTimeout(() => setCopiedAdb(false), 2000);
     } catch {
       // Ignore clipboard failure
     }
@@ -386,7 +422,7 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
               </h2>
             </div>
             <p className={`text-xs mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-              Enrôlement Android Enterprise dès l'allumage (7 taps sur l'écran) &amp; activation Device Owner
+              Compatible avec tout smartphone ou tablette Android 8 à 16 (Installation directe, QR 7-taps ou ADB)
             </p>
           </div>
 
@@ -474,138 +510,277 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
         {/* Modal Body: Active Step Content */}
         <div className="p-6 overflow-y-auto flex-1 space-y-6">
 
-          {/* ======================= ÉTAPE 1 : QR CODE 7-TAP & CONNEXION ======================= */}
+          {/* ======================= ÉTAPE 1 : AJOUT UNIVERSEL & CONNEXION ======================= */}
           {currentStep === 1 && (
             <div className="space-y-5 animate-fadeIn">
-              <div className="text-center max-w-xl mx-auto space-y-2">
+              {/* Mode Selector Tabs */}
+              <div className={`grid grid-cols-3 gap-2 p-1.5 rounded-2xl border text-xs font-bold ${
+                isDark ? 'bg-[#070D1E] border-[#1E2E56]' : 'bg-slate-100 border-slate-200'
+              }`}>
+                <button
+                  type="button"
+                  onClick={() => setEnrollMode('direct')}
+                  className={`py-2 px-3 rounded-xl flex items-center justify-center gap-1.5 transition ${
+                    enrollMode === 'direct'
+                      ? 'bg-emerald-600 text-white shadow'
+                      : isDark ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Smartphone className="w-3.5 h-3.5" />
+                  <span>Tout Appareil</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEnrollMode('enterprise7tap')}
+                  className={`py-2 px-3 rounded-xl flex items-center justify-center gap-1.5 transition ${
+                    enrollMode === 'enterprise7tap'
+                      ? 'bg-emerald-600 text-white shadow'
+                      : isDark ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <QrCode className="w-3.5 h-3.5" />
+                  <span>7-Taps Usine</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEnrollMode('adb')}
+                  className={`py-2 px-3 rounded-xl flex items-center justify-center gap-1.5 transition ${
+                    enrollMode === 'adb'
+                      ? 'bg-emerald-600 text-white shadow'
+                      : isDark ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Usb className="w-3.5 h-3.5" />
+                  <span>Câble USB (ADB)</span>
+                </button>
+              </div>
+
+              <div className="text-center max-w-xl mx-auto space-y-1.5">
                 <h3 className="text-base sm:text-lg font-bold">
-                  Étape 1 : Enrôlement QR Android Enterprise (7 taps à l'allumage)
+                  {enrollMode === 'direct'
+                    ? 'Étape 1 : Ajouter LockER à n’importe quel appareil (Sans réinitialisation)'
+                    : enrollMode === 'enterprise7tap'
+                      ? 'Étape 1 : Enrôlement QR Android Enterprise (7 taps à l’allumage)'
+                      : 'Étape 1 : Enrôlement rapide par câble USB (ADB)'}
                 </h3>
                 <p className={`text-xs ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-                  Sur un téléphone neuf ou réinitialisé (écran « Bienvenue »), tapotez <b>7 fois rapidement</b> sur un espace vide de l'écran puis scannez ce QR Code pour installer LockER automatiquement en mode <b>Device Owner</b>.
+                  {enrollMode === 'direct'
+                    ? 'Scannez ce QR Code avec l’appareil photo ou ouvrez le lien sur le téléphone cible pour télécharger LockER et le connecter automatiquement.'
+                    : enrollMode === 'enterprise7tap'
+                      ? 'Sur un téléphone neuf ou réinitialisé (écran « Bienvenue »), tapotez 7 fois rapidement sur l’écran puis scannez ce QR Code pour activer Device Owner.'
+                      : 'Branchez n’importe quel appareil Android (débogage USB activé) pour installer LockER et configurer toutes les permissions automatiquement.'}
                 </p>
               </div>
 
               <div className="flex flex-col sm:flex-row items-center sm:items-start justify-center gap-6">
-                {/* QR Code Container */}
-                <div className={`p-4 rounded-3xl border shadow-xl flex flex-col items-center justify-center relative shrink-0 ${
-                  isDark ? 'bg-[#070D1E] border-[#1E2E56]' : 'bg-white border-slate-200'
-                }`}>
-                  <div className="p-2.5 bg-white rounded-2xl shadow-inner">
-                    <img 
-                      src={qrImageUrl}
-                      alt="QR Code Enrôlement Android Enterprise 7-Tap"
-                      onError={() => {
-                        if (!qrFallback) setQrFallback(true);
-                      }}
-                      className="w-52 h-52 object-contain"
-                    />
-                  </div>
-                  <span className="text-[11px] font-mono font-semibold text-emerald-400 mt-2.5 flex items-center gap-1.5">
-                    <Radio className="w-3.5 h-3.5 animate-pulse" />
-                    app-release.apk (v2.2.0)
-                  </span>
-                  {provisioningMeta?.apk_checksum_sha256_b64url && (
-                    <span className={`text-[10px] font-mono mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-                      SHA-256 : {provisioningMeta.apk_checksum_sha256_b64url.slice(0, 14)}…
+                {/* Left Container: QR Code or ADB Box */}
+                {enrollMode !== 'adb' ? (
+                  <div className={`p-4 rounded-3xl border shadow-xl flex flex-col items-center justify-center relative shrink-0 ${
+                    isDark ? 'bg-[#070D1E] border-[#1E2E56]' : 'bg-white border-slate-200'
+                  }`}>
+                    <div className="p-2.5 bg-white rounded-2xl shadow-inner">
+                      <img
+                        src={enrollMode === 'direct' ? directInstallQrUrl : qrImageUrl}
+                        alt={enrollMode === 'direct' ? 'QR Code Installation Directe LockER' : 'QR Code Enrôlement Android Enterprise 7-Tap'}
+                        onError={() => {
+                          if (enrollMode === 'enterprise7tap' && !qrFallback) setQrFallback(true);
+                        }}
+                        className="w-52 h-52 object-contain"
+                      />
+                    </div>
+                    <span className="text-[11px] font-mono font-semibold text-emerald-400 mt-2.5 flex items-center gap-1.5">
+                      <Radio className="w-3.5 h-3.5 animate-pulse" />
+                      app-release.apk (v2.3.0)
                     </span>
-                  )}
-
-                  <div className="flex items-center gap-2 mt-3 w-full">
-                    <a
-                      href={qrImageUrl}
-                      download="locker_enrollment_qr.png"
-                      className={`flex-1 py-1.5 px-2.5 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 transition ${
-                        isDark
-                          ? 'bg-slate-800/80 border-slate-700 hover:bg-slate-800 text-slate-200'
-                          : 'bg-slate-100 border-slate-300 hover:bg-slate-200 text-slate-700'
-                      }`}
-                    >
-                      <Download className="w-3 h-3" />
-                      <span>PNG</span>
-                    </a>
-                    {provisioningMeta?.payload_json && (
-                      <button
-                        type="button"
-                        onClick={handleCopyPayload}
-                        className={`flex-1 py-1.5 px-2.5 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 transition ${
-                          isDark
-                            ? 'bg-slate-800/80 border-slate-700 hover:bg-slate-800 text-slate-200'
-                            : 'bg-slate-100 border-slate-300 hover:bg-slate-200 text-slate-700'
-                        }`}
-                      >
-                        {copiedPayload ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                        <span>{copiedPayload ? 'Copié' : 'JSON'}</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Right column: 7-tap guide, Wi-Fi optional config & live status */}
-                <div className="flex-1 w-full max-w-sm space-y-3.5">
-                  <div className={`p-3.5 rounded-2xl border text-xs space-y-1.5 ${
-                    isDark ? 'bg-[#070D1E] border-[#1E2E56] text-slate-300' : 'bg-slate-50 border-slate-200 text-slate-700'
-                  }`}>
-                    <div className="font-bold text-emerald-400">Procédure 7 taps à l'allumage :</div>
-                    <div>1. Réinitialiser le téléphone sans compte Google (pas de verrou FRP).</div>
-                    <div>2. Tapoter <b>7 fois</b> sur l'écran « Bienvenue » puis scanner le QR Code.</div>
-                    <div>3. Connecter un Wi-Fi/4G sans portail captif (partage 4G recommandé).</div>
-                    <div>4. LockER s'installe en <b>Device Owner</b> sans blocage « Just a sec... ».</div>
-                  </div>
-
-                  {/* Optional Wi-Fi pre-configuration */}
-                  <div className={`rounded-2xl border overflow-hidden ${
-                    isDark ? 'bg-[#070D1E] border-[#1E2E56]' : 'bg-slate-50 border-slate-200'
-                  }`}>
-                    <button
-                      type="button"
-                      onClick={() => setShowWifiConfig(!showWifiConfig)}
-                      className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-semibold"
-                    >
-                      <span className="flex items-center gap-2">
-                        <Wifi className="w-3.5 h-3.5 text-cyan-400" />
-                        <span>Wi-Fi automatique dans le QR (optionnel)</span>
+                    {provisioningMeta?.apk_checksum_sha256_b64url && (
+                      <span className={`text-[10px] font-mono mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                        SHA-256 : {provisioningMeta.apk_checksum_sha256_b64url.slice(0, 14)}…
                       </span>
-                      {showWifiConfig ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                    </button>
+                    )}
 
-                    {showWifiConfig && (
-                      <div className="px-3.5 pb-3.5 pt-1 space-y-2 border-t border-slate-700/40 text-xs">
-                        <input
-                          type="text"
-                          value={wifiSsid}
-                          onChange={(e) => setWifiSsid(e.target.value)}
-                          placeholder="Nom du Wi-Fi (SSID)"
-                          className={`w-full px-2.5 py-1.5 rounded-lg border text-xs ${
-                            isDark ? 'bg-[#0B132B] border-slate-700 text-white' : 'bg-white border-slate-300 text-slate-800'
-                          }`}
-                        />
-                        <div className="grid grid-cols-2 gap-2">
-                          <select
-                            value={wifiSecurity}
-                            onChange={(e) => setWifiSecurity(e.target.value as 'WPA' | 'WEP' | 'NONE')}
-                            className={`px-2.5 py-1.5 rounded-lg border text-xs ${
-                              isDark ? 'bg-[#0B132B] border-slate-700 text-white' : 'bg-white border-slate-300 text-slate-800'
+                    <div className="flex items-center gap-2 mt-3 w-full">
+                      {enrollMode === 'direct' ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={handleCopyInstallLink}
+                            className={`flex-1 py-1.5 px-2.5 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 transition ${
+                              isDark
+                                ? 'bg-slate-800/80 border-slate-700 hover:bg-slate-800 text-slate-200'
+                                : 'bg-slate-100 border-slate-300 hover:bg-slate-200 text-slate-700'
                             }`}
                           >
-                            <option value="WPA">WPA / WPA2</option>
-                            <option value="WEP">WEP</option>
-                            <option value="NONE">Ouvert (Sans mot de passe)</option>
-                          </select>
-                          <input
-                            type="password"
-                            value={wifiPassword}
-                            disabled={wifiSecurity === 'NONE'}
-                            onChange={(e) => setWifiPassword(e.target.value)}
-                            placeholder="Mot de passe Wi-Fi"
-                            className={`px-2.5 py-1.5 rounded-lg border text-xs disabled:opacity-50 ${
-                              isDark ? 'bg-[#0B132B] border-slate-700 text-white' : 'bg-white border-slate-300 text-slate-800'
+                            {copiedLink ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                            <span>{copiedLink ? 'Lien copié' : 'Copier lien'}</span>
+                          </button>
+                          <a
+                            href={directApkUrl}
+                            download="app-release.apk"
+                            className={`flex-1 py-1.5 px-2.5 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 transition ${
+                              isDark
+                                ? 'bg-slate-800/80 border-slate-700 hover:bg-slate-800 text-slate-200'
+                                : 'bg-slate-100 border-slate-300 hover:bg-slate-200 text-slate-700'
                             }`}
-                          />
-                        </div>
-                      </div>
-                    )}
+                          >
+                            <Download className="w-3 h-3" />
+                            <span>APK</span>
+                          </a>
+                        </>
+                      ) : (
+                        <>
+                          <a
+                            href={qrImageUrl}
+                            download="locker_enrollment_qr.png"
+                            className={`flex-1 py-1.5 px-2.5 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 transition ${
+                              isDark
+                                ? 'bg-slate-800/80 border-slate-700 hover:bg-slate-800 text-slate-200'
+                                : 'bg-slate-100 border-slate-300 hover:bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            <Download className="w-3 h-3" />
+                            <span>PNG</span>
+                          </a>
+                          {provisioningMeta?.payload_json && (
+                            <button
+                              type="button"
+                              onClick={handleCopyPayload}
+                              className={`flex-1 py-1.5 px-2.5 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 transition ${
+                                isDark
+                                  ? 'bg-slate-800/80 border-slate-700 hover:bg-slate-800 text-slate-200'
+                                  : 'bg-slate-100 border-slate-300 hover:bg-slate-200 text-slate-700'
+                              }`}
+                            >
+                              {copiedPayload ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                              <span>{copiedPayload ? 'Copié' : 'JSON'}</span>
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
                   </div>
+                ) : (
+                  <div className={`p-4 rounded-3xl border shadow-xl w-full sm:w-64 space-y-3 shrink-0 ${
+                    isDark ? 'bg-[#070D1E] border-[#1E2E56]' : 'bg-white border-slate-200'
+                  }`}>
+                    <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
+                      <Usb className="w-4 h-4" />
+                      <span>Commande PowerShell</span>
+                    </div>
+                    <pre className="p-2.5 rounded-xl bg-black/50 text-[10px] font-mono text-cyan-300 overflow-x-auto whitespace-pre-wrap break-all">
+{`.\\scripts\\enroll_adb.ps1 -ServerUrl "${cleanApiUrl}"`}
+                    </pre>
+                    <button
+                      type="button"
+                      onClick={handleCopyAdbCmd}
+                      className="w-full py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      {copiedAdb ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedAdb ? 'Commande copiée' : 'Copier la commande'}</span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Right column: Mode-specific guide, Wi-Fi optional config & live status */}
+                <div className="flex-1 w-full max-w-sm space-y-3.5">
+                  {enrollMode === 'direct' && (
+                    <div className={`p-3.5 rounded-2xl border text-xs space-y-1.5 ${
+                      isDark ? 'bg-[#070D1E] border-[#1E2E56] text-slate-300' : 'bg-slate-50 border-slate-200 text-slate-700'
+                    }`}>
+                      <div className="font-bold text-emerald-400">Procédure universelle (tout téléphone) :</div>
+                      <div>1. Scannez le QR Code avec la caméra du téléphone cible.</div>
+                      <div>2. Téléchargez et installez <b>LockER Agent (.apk)</b>.</div>
+                      <div>3. Appuyez sur <b>Connecter l’application</b> sur la page mobile (ou ouvrez l’app).</div>
+                      <div>4. Activez <b>Admin Appareil</b> &amp; <b>Superposition d’écran</b> pour que le verrouillage fonctionne sur tout appareil.</div>
+                      <a
+                        href={installPageUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-cyan-400 hover:underline font-semibold pt-1"
+                      >
+                        <span>Ouvrir la page /install</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  )}
+
+                  {enrollMode === 'enterprise7tap' && (
+                    <>
+                      <div className={`p-3.5 rounded-2xl border text-xs space-y-1.5 ${
+                        isDark ? 'bg-[#070D1E] border-[#1E2E56] text-slate-300' : 'bg-slate-50 border-slate-200 text-slate-700'
+                      }`}>
+                        <div className="font-bold text-emerald-400">Procédure 7 taps à l'allumage :</div>
+                        <div>1. Réinitialiser le téléphone sans compte Google (pas de verrou FRP).</div>
+                        <div>2. Tapoter <b>7 fois</b> sur l'écran « Bienvenue » puis scanner le QR Code.</div>
+                        <div>3. Connecter un Wi-Fi/4G sans portail captif (partage 4G recommandé).</div>
+                        <div>4. LockER s'installe en <b>Device Owner</b> (protection matérielle maximale).</div>
+                      </div>
+
+                      {/* Optional Wi-Fi pre-configuration */}
+                      <div className={`rounded-2xl border overflow-hidden ${
+                        isDark ? 'bg-[#070D1E] border-[#1E2E56]' : 'bg-slate-50 border-slate-200'
+                      }`}>
+                        <button
+                          type="button"
+                          onClick={() => setShowWifiConfig(!showWifiConfig)}
+                          className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-semibold"
+                        >
+                          <span className="flex items-center gap-2">
+                            <Wifi className="w-3.5 h-3.5 text-cyan-400" />
+                            <span>Wi-Fi automatique dans le QR (optionnel)</span>
+                          </span>
+                          {showWifiConfig ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                        </button>
+
+                        {showWifiConfig && (
+                          <div className="px-3.5 pb-3.5 pt-1 space-y-2 border-t border-slate-700/40 text-xs">
+                            <input
+                              type="text"
+                              value={wifiSsid}
+                              onChange={(e) => setWifiSsid(e.target.value)}
+                              placeholder="Nom du Wi-Fi (SSID)"
+                              className={`w-full px-2.5 py-1.5 rounded-lg border text-xs ${
+                                isDark ? 'bg-[#0B132B] border-slate-700 text-white' : 'bg-white border-slate-300 text-slate-800'
+                              }`}
+                            />
+                            <div className="grid grid-cols-2 gap-2">
+                              <select
+                                value={wifiSecurity}
+                                onChange={(e) => setWifiSecurity(e.target.value as 'WPA' | 'WEP' | 'NONE')}
+                                className={`px-2.5 py-1.5 rounded-lg border text-xs ${
+                                  isDark ? 'bg-[#0B132B] border-slate-700 text-white' : 'bg-white border-slate-300 text-slate-800'
+                                }`}
+                              >
+                                <option value="WPA">WPA / WPA2</option>
+                                <option value="WEP">WEP</option>
+                                <option value="NONE">Ouvert (Sans mot de passe)</option>
+                              </select>
+                              <input
+                                type="password"
+                                value={wifiPassword}
+                                disabled={wifiSecurity === 'NONE'}
+                                onChange={(e) => setWifiPassword(e.target.value)}
+                                placeholder="Mot de passe Wi-Fi"
+                                className={`px-2.5 py-1.5 rounded-lg border text-xs disabled:opacity-50 ${
+                                  isDark ? 'bg-[#0B132B] border-slate-700 text-white' : 'bg-white border-slate-300 text-slate-800'
+                                }`}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+
+                  {enrollMode === 'adb' && (
+                    <div className={`p-3.5 rounded-2xl border text-xs space-y-1.5 ${
+                      isDark ? 'bg-[#070D1E] border-[#1E2E56] text-slate-300' : 'bg-slate-50 border-slate-200 text-slate-700'
+                    }`}>
+                      <div className="font-bold text-emerald-400">Enrôlement USB universel :</div>
+                      <div>1. Activez les <b>Options développeur &gt; Débogage USB</b> sur le téléphone.</div>
+                      <div>2. Branchez le câble USB et exécutez le script ci-contre.</div>
+                      <div>3. Fonctionne avec <b>ou sans</b> compte Google (Device Owner si neuf, sinon Admin + Superposition auto).</div>
+                    </div>
+                  )}
 
                   {/* Status Radar & Handshake Waiting Box */}
                   <div className={`p-4 rounded-2xl border space-y-3 ${
@@ -628,7 +803,7 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
                         <div className="text-xs opacity-80">
                           {isStep1Validated 
                             ? 'Le terminal a envoyé son jeton d\'enrôlement MDM.'
-                            : 'Validation automatique dès la fin de l\'installation.'}
+                            : 'Validation automatique dès l’ouverture de LockER sur l’appareil.'}
                         </div>
                       </div>
                     </div>
@@ -636,7 +811,28 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
                     {isStep1Validated && (
                       <div className="pt-2 border-t border-emerald-500/30 text-xs space-y-1">
                         <div><b>Appareil détecté :</b> {pairedDevice?.model || 'Smartphone Android'}</div>
-                        <div><b>IMEI capté :</b> <span className="font-mono text-emerald-300">{pairedDevice?.imei}</span></div>
+                        <div><b>IMEI / ID capté :</b> <span className="font-mono text-emerald-300">{pairedDevice?.imei}</span></div>
+                      </div>
+                    )}
+
+                    {!isStep1Validated && recentDevices.length > 0 && (
+                      <div className="pt-2 border-t border-slate-700/50 space-y-1.5">
+                        <div className="text-[11px] text-slate-400">Déjà connecté avant l’ouverture ? Sélectionnez-le :</div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {recentDevices.map((dev) => (
+                            <button
+                              key={dev.imei}
+                              type="button"
+                              onClick={() => {
+                                setPairedDevice(dev);
+                                setIsStep1Validated(true);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-emerald-700/60 border border-slate-700 text-[11px] text-slate-200 font-mono transition"
+                            >
+                              {dev.model} ({dev.imei.slice(-6)})
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     )}
                   </div>

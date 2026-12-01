@@ -289,7 +289,7 @@ export const FleetTable: React.FC<FleetTableProps> = ({
                           {/* Aperçu Kiosk Lock Screen */}
                           <button
                             onClick={() => onOpenLockScreenPreview(driver)}
-                            title="Aperçu Écran de Verrouillage Samsung"
+                            title="Aperçu Écran de Verrouillage Android"
                             className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition"
                           >
                             <Eye className="w-3.5 h-3.5" />

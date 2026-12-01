@@ -4,7 +4,10 @@ import hmac
 import hashlib
 from datetime import datetime
 from typing import Optional
-import stripe
+try:
+    import stripe
+except ImportError:  # Permet de lancer l'API/tests même si stripe n'est pas installé en local
+    stripe = None
 from pydantic import BaseModel
 from fastapi import APIRouter, Request, HTTPException, Depends, Body, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,6 +37,8 @@ async def stripe_webhook(request: Request, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=400, detail="En-tête stripe-signature manquant.")
 
     if settings.STRIPE_WEBHOOK_SECRET and settings.STRIPE_WEBHOOK_SECRET != "whsec_placeholder":
+        if stripe is None:
+            raise HTTPException(status_code=500, detail="Dépendance stripe non installée sur ce serveur.")
         try:
             event = stripe.Webhook.construct_event(
                 payload, sig_header, settings.STRIPE_WEBHOOK_SECRET

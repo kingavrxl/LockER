@@ -6,10 +6,16 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import android.widget.Toast
+import androidx.work.BackoffPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
 import com.locker.agent.LockerApp
 import com.locker.agent.manager.LockerPolicyManager
 import com.locker.agent.service.LockerPersistentService
 import com.locker.agent.util.NetworkConfig
+import com.locker.agent.worker.PostProvisioningWorker
+import java.util.concurrent.TimeUnit
 
 class LockerDeviceAdminReceiver : DeviceAdminReceiver() {
 
@@ -28,7 +34,8 @@ class LockerDeviceAdminReceiver : DeviceAdminReceiver() {
         if (policyManager.isDeviceOwner()) {
             policyManager.setupDeviceOwnerPolicies()
         }
-        Toast.makeText(context, "LockER Device Owner Actif", Toast.LENGTH_LONG).show()
+        LockerApp.scheduleBackgroundWorkers(context)
+        Toast.makeText(context, "Protection LockER activée", Toast.LENGTH_SHORT).show()
     }
 
     override fun onProfileProvisioningComplete(context: Context, intent: Intent) {
@@ -41,11 +48,36 @@ class LockerDeviceAdminReceiver : DeviceAdminReceiver() {
         val policyManager = LockerPolicyManager(context)
         policyManager.setupInitialProvisioningPolicies()
 
-        // Enregistrer le terminal auprès du Cloud (et démarrer le daemon si Setup Wizard est terminé)
-        com.locker.agent.LockerApp.syncWithCloudNow(context)
-        if (com.locker.agent.LockerApp.isDeviceProvisioned(context)) {
+        // Planifier la finalisation post-SetupWizard (indispensable sous Android 9/10/11 et 12+)
+        try {
+            val postWork = OneTimeWorkRequestBuilder<PostProvisioningWorker>()
+                .setInitialDelay(5, TimeUnit.SECONDS)
+                .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
+                .build()
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                "locker_post_provisioning",
+                ExistingWorkPolicy.REPLACE,
+                postWork
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Planification PostProvisioningWorker: ${e.message}")
+        }
+
+        LockerApp.syncWithCloudNow(context)
+        if (LockerApp.isDeviceProvisioned(context) && LockerApp.isUserSetupComplete(context)) {
             LockerPersistentService.start(context)
         }
+    }
+
+    override fun onDisableRequested(context: Context, intent: Intent): CharSequence {
+        val prefs = context.getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+        val isLocked = prefs.getBoolean("is_locked", false)
+        if (isLocked) {
+            val reason = prefs.getString("lock_reason", "Échéance journalière dépassée") ?: "Échéance dépassée"
+            LockerPolicyManager(context).lockDevice(reason, NetworkConfig.getSupportPhone(context))
+            return "Verrouillage LockER actif : régularisez votre paiement avant de modifier les droits."
+        }
+        return "La désactivation de LockER interrompt la protection antivol de votre appareil."
     }
 
     override fun onDisabled(context: Context, intent: Intent) {

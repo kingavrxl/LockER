@@ -9,13 +9,19 @@ import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
+import com.locker.agent.LockerApp
 import com.locker.agent.R
+import com.locker.agent.manager.LockOverlayManager
+import com.locker.agent.manager.LockerPolicyManager
+import com.locker.agent.util.NetworkConfig
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -30,8 +36,14 @@ class LockScreenActivity : Activity() {
     private lateinit var btnRefreshStatus: Button
     private lateinit var btnEmergencyCall: Button
 
-    private var supportPhoneNumber: String = "+2290191521518"
+    private var supportPhoneNumber: String = NetworkConfig.DEFAULT_SUPPORT_PHONE
     private var isUnlockedExplicitly = false
+    private var allowDialerUntilElapsed: Long = 0L
+
+    companion object {
+        @Volatile
+        var isForegroundVisible: Boolean = false
+    }
 
     // Récepteur pour fermer l'activité dès la réception de l'ordre UNLOCK
     private val unlockReceiver = object : BroadcastReceiver() {
@@ -44,16 +56,24 @@ class LockScreenActivity : Activity() {
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent?.getBooleanExtra("EXTRA_UNLOCK", false) == true) {
-            Log.i("LockScreen", "onNewIntent avec EXTRA_UNLOCK=true !")
+        val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+        if (intent?.getBooleanExtra("EXTRA_UNLOCK", false) == true || !prefs.getBoolean("is_locked", false)) {
+            Log.i("LockScreen", "onNewIntent avec déverrouillage actif !")
             performUnlock()
+            return
+        }
+        val reason = intent?.getStringExtra("EXTRA_REASON") ?: prefs.getString("lock_reason", null)
+        if (!reason.isNullOrBlank()) {
+            tvReason.text = "Motif : $reason"
         }
     }
 
     private fun performUnlock() {
         isUnlockedExplicitly = true
+        allowDialerUntilElapsed = 0L
         val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
         prefs.edit().putBoolean("is_locked", false).apply()
+        LockOverlayManager.hide(this)
         try {
             stopLockTask()
         } catch (e: Exception) {
@@ -64,7 +84,13 @@ class LockScreenActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        
+
+        val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+        if (intent?.getBooleanExtra("EXTRA_UNLOCK", false) == true || !prefs.getBoolean("is_locked", false)) {
+            performUnlock()
+            return
+        }
+
         // Configuration plein écran strict et au-dessus de l'écran de verrouillage standard
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -87,21 +113,25 @@ class LockScreenActivity : Activity() {
         btnRefreshStatus = findViewById(R.id.btnRefreshStatus)
         btnEmergencyCall = findViewById(R.id.btnEmergencyCall)
 
-        val reason = intent.getStringExtra("EXTRA_REASON") ?: "Paiement en retard de plus de 3 jours"
+        val reason = intent.getStringExtra("EXTRA_REASON")
+            ?: prefs.getString("lock_reason", "Paiement en retard de plus de 3 jours")
+            ?: "Paiement en retard de plus de 3 jours"
         supportPhoneNumber = intent.getStringExtra("EXTRA_SUPPORT_PHONE")
-            ?: com.locker.agent.util.NetworkConfig.getSupportPhone(this)
+            ?: prefs.getString("support_phone", null)
+            ?: NetworkConfig.getSupportPhone(this)
         tvReason.text = "Motif : $reason"
 
         setupActions()
 
-        // Activer le mode Kiosk non-quittable si l'application est Device Owner
-        try {
-            startLockTask()
-        } catch (e: Exception) {
-            Log.w("LockScreen", "startLockTask warning: ${e.message}")
+        // Activer LockTaskMode uniquement si l'application est Device Owner (évite le dialogue d'épinglage contournable)
+        if (LockerApp.isDeviceOwner(this)) {
+            try {
+                startLockTask()
+            } catch (e: Exception) {
+                Log.w("LockScreen", "startLockTask warning: ${e.message}")
+            }
         }
 
-        // Enregistrer le récepteur d'événement UNLOCK
         val filter = IntentFilter("com.locker.agent.ACTION_UNLOCK")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(unlockReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -110,8 +140,38 @@ class LockScreenActivity : Activity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        isForegroundVisible = true
+        allowDialerUntilElapsed = 0L
+        LockOverlayManager.clearDialerGrace()
+
+        val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("is_locked", false)) {
+            performUnlock()
+            return
+        }
+
+        if (!LockerApp.isDeviceOwner(this) && LockOverlayManager.canDrawOverlays(this)) {
+            val reason = prefs.getString("lock_reason", "Échéance dépassée") ?: "Échéance dépassée"
+            LockOverlayManager.show(this, reason, supportPhoneNumber)
+        }
+    }
+
+    private fun openExternalDialer(uri: Uri) {
+        try {
+            allowDialerUntilElapsed = SystemClock.elapsedRealtime() + 45_000L
+            LockOverlayManager.grantDialerGrace(this, 45_000L)
+            val dialIntent = Intent(Intent.ACTION_DIAL, uri)
+            startActivity(dialIntent)
+        } catch (e: Exception) {
+            allowDialerUntilElapsed = 0L
+            LockOverlayManager.clearDialerGrace()
+            Toast.makeText(this, "Composeur téléphonique indisponible.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun setupActions() {
-        // 1. Bouton Payer Immédiatement (Options Mobile Money Bénin MTN / Moov)
         btnPayNow.setOnClickListener {
             val options = arrayOf(
                 "🟡 MTN Mobile Money (*133#)",
@@ -122,54 +182,30 @@ class LockScreenActivity : Activity() {
                 .setTitle("Régulariser mon versement Mobile Money")
                 .setItems(options) { _, which ->
                     when (which) {
-                        0 -> {
-                            val ussdIntent = Intent(Intent.ACTION_DIAL).apply {
-                                data = Uri.parse("tel:" + Uri.encode("*133#"))
-                            }
-                            startActivity(ussdIntent)
-                        }
-                        1 -> {
-                            val ussdIntent = Intent(Intent.ACTION_DIAL).apply {
-                                data = Uri.parse("tel:" + Uri.encode("*880#"))
-                            }
-                            startActivity(ussdIntent)
-                        }
-                        2 -> {
-                            val callIntent = Intent(Intent.ACTION_DIAL).apply {
-                                data = Uri.parse("tel:$supportPhoneNumber")
-                            }
-                            startActivity(callIntent)
-                        }
+                        0 -> openExternalDialer(Uri.parse("tel:" + Uri.encode("*133#")))
+                        1 -> openExternalDialer(Uri.parse("tel:" + Uri.encode("*880#")))
+                        2 -> openExternalDialer(Uri.parse("tel:$supportPhoneNumber"))
                     }
                 }
                 .setNegativeButton("Fermer", null)
                 .show()
         }
 
-        // 2. Appeler le support de la flotte (Direct dialer)
         btnCallSupport.setOnClickListener {
-            val callIntent = Intent(Intent.ACTION_DIAL).apply {
-                data = Uri.parse("tel:$supportPhoneNumber")
-            }
-            startActivity(callIntent)
+            openExternalDialer(Uri.parse("tel:$supportPhoneNumber"))
         }
 
-        // 3. Appel d'urgence 112 (Conformité légale impérative)
         btnEmergencyCall.setOnClickListener {
-            val emergencyIntent = Intent(Intent.ACTION_DIAL).apply {
-                data = Uri.parse("tel:112")
-            }
-            startActivity(emergencyIntent)
+            openExternalDialer(Uri.parse("tel:112"))
         }
 
-        // 4. Actualiser l'état (Ping le serveur pour vérifier si le déverrouillage est ordonné)
         btnRefreshStatus.setOnClickListener {
             Toast.makeText(this, "Vérification auprès du serveur central...", Toast.LENGTH_SHORT).show()
             Thread {
                 try {
                     val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
-                    val androidId = android.provider.Settings.Secure.getString(contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: ""
-                    val imei = prefs.getString("assigned_imei", androidId) ?: androidId
+                    val androidId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: ""
+                    val imei = LockerApp.resolveDeviceImei(this@LockScreenActivity)
                     val token = prefs.getString("device_auth_token", "") ?: ""
                     val client = OkHttpClient()
                     val json = JSONObject().apply {
@@ -179,20 +215,26 @@ class LockScreenActivity : Activity() {
                     }
                     val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
                     val request = Request.Builder()
-                        .url(com.locker.agent.util.NetworkConfig.getHeartbeatUrl(this@LockScreenActivity))
+                        .url(NetworkConfig.getHeartbeatUrl(this@LockScreenActivity))
                         .post(body)
                         .build()
-                    val response = client.newCall(request).execute()
-                    if (response.isSuccessful) {
-                        val respBody = response.body?.string() ?: ""
-                        val respJson = JSONObject(respBody)
-                        val isLocked = respJson.optBoolean("is_locked", true)
-                        runOnUiThread {
-                            if (!isLocked) {
-                                Toast.makeText(this@LockScreenActivity, "Déverrouillage validé par le serveur !", Toast.LENGTH_LONG).show()
-                                performUnlock()
-                            } else {
-                                Toast.makeText(this@LockScreenActivity, "Ce terminal est toujours marqué comme bloqué sur le serveur.", Toast.LENGTH_LONG).show()
+                    client.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) {
+                            val respBody = response.body?.string() ?: ""
+                            val respJson = JSONObject(respBody)
+                            val isLocked = respJson.optBoolean("is_locked", true)
+                            runOnUiThread {
+                                if (!isLocked) {
+                                    Toast.makeText(this@LockScreenActivity, "Déverrouillage validé par le serveur !", Toast.LENGTH_LONG).show()
+                                    LockerPolicyManager(this@LockScreenActivity).unlockDevice()
+                                    performUnlock()
+                                } else {
+                                    Toast.makeText(this@LockScreenActivity, "Ce terminal est toujours marqué comme bloqué sur le serveur.", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        } else {
+                            runOnUiThread {
+                                Toast.makeText(this@LockScreenActivity, "Serveur HTTP ${response.code}", Toast.LENGTH_SHORT).show()
                             }
                         }
                     }
@@ -205,7 +247,26 @@ class LockScreenActivity : Activity() {
         }
     }
 
-    // Interdire la touche Retour pour quitter l'écran de verrouillage
+    private fun bringBackIfStillLocked() {
+        if (isFinishing || isDestroyed || isUnlockedExplicitly) return
+        if (SystemClock.elapsedRealtime() < allowDialerUntilElapsed || LockOverlayManager.isDialerGraceActive()) return
+        val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("is_locked", false)) {
+            if (!LockerApp.isDeviceOwner(this) && LockOverlayManager.canDrawOverlays(this)) {
+                val reason = prefs.getString("lock_reason", "Échéance dépassée") ?: "Échéance dépassée"
+                LockOverlayManager.show(this, reason, supportPhoneNumber)
+            }
+            try {
+                val intent = Intent(this, LockScreenActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                }
+                startActivity(intent)
+            } catch (e: Exception) {
+                Log.d("LockScreen", "bringBackIfStillLocked: ${e.message}")
+            }
+        }
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         // Bloqué pour maintenir le Kiosk
@@ -213,39 +274,19 @@ class LockScreenActivity : Activity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (isFinishing || isDestroyed || isUnlockedExplicitly) return
-        val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
-        if (prefs.getBoolean("is_locked", false)) {
-            val intent = Intent(this, LockScreenActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-            }
-            startActivity(intent)
-        }
+        bringBackIfStillLocked()
     }
 
     override fun onPause() {
         super.onPause()
-        if (isFinishing || isDestroyed || isUnlockedExplicitly) return
-        val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
-        if (prefs.getBoolean("is_locked", false)) {
-            val intent = Intent(this, LockScreenActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-            }
-            startActivity(intent)
-        }
+        isForegroundVisible = false
+        bringBackIfStillLocked()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
-            if (isFinishing || isDestroyed || isUnlockedExplicitly) return
-            val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
-            if (prefs.getBoolean("is_locked", false)) {
-                val intent = Intent(this, LockScreenActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-                }
-                startActivity(intent)
-            }
+            bringBackIfStillLocked()
         }
     }
 
@@ -258,6 +299,7 @@ class LockScreenActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        isForegroundVisible = false
         try {
             unregisterReceiver(unlockReceiver)
         } catch (e: Exception) {

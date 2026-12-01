@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#0F172A"
@@ -10,16 +9,16 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="24dp"
+        android:padding="20dp"
         android:gravity="center_horizontal">
 
         <!-- Header MDM -->
         <ImageView
-            android:layout_width="72dp"
-            android:layout_height="72dp"
+            android:layout_width="64dp"
+            android:layout_height="64dp"
             android:src="@android:drawable/ic_lock_lock"
             android:tint="#10B981"
-            android:layout_marginTop="20dp"
+            android:layout_marginTop="12dp"
             android:contentDescription="LockER Icon" />
 
         <TextView
@@ -29,7 +28,7 @@
             android:textColor="#FFFFFF"
             android:textSize="22sp"
             android:textStyle="bold"
-            android:layout_marginTop="12dp" />
+            android:layout_marginTop="10dp" />
 
         <TextView
             android:id="@+id/tvCloudStatus"
@@ -40,19 +39,65 @@
             android:textSize="13sp"
             android:layout_marginTop="6dp" />
 
+        <!-- Card Serveur Cloud -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:background="#1E293B"
+            android:padding="14dp"
+            android:layout_marginTop="16dp">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="SERVEUR CLOUD ACTIF"
+                    android:textColor="#94A3B8"
+                    android:textSize="10sp"
+                    android:textStyle="bold"
+                    android:letterSpacing="0.05" />
+
+                <TextView
+                    android:id="@+id/tvServerUrl"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="https://locker-2nuk.onrender.com"
+                    android:textColor="#38BDF8"
+                    android:textSize="12sp"
+                    android:textStyle="bold"
+                    android:layout_marginTop="2dp" />
+            </LinearLayout>
+
+            <Button
+                android:id="@+id/btnChangeServer"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:text="Modifier"
+                android:textSize="11sp"
+                android:textColor="#FFFFFF"
+                android:backgroundTint="#334155" />
+        </LinearLayout>
+
         <!-- Card Infos Matériel -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
             android:background="#1E293B"
-            android:padding="18dp"
-            android:layout_marginTop="24dp">
+            android:padding="16dp"
+            android:layout_marginTop="12dp">
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="IDENTIFIANTS MATÉRIELS DÉTECTÉS"
+                android:text="IDENTIFIANTS &amp; ÉTAT DE PROTECTION"
                 android:textColor="#94A3B8"
                 android:textSize="11sp"
                 android:textStyle="bold"
@@ -76,11 +121,11 @@
                 android:id="@+id/tvImei"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="IMEI : Détection en cours..."
+                android:text="Identifiant : Détection en cours..."
                 android:textColor="#38BDF8"
                 android:textSize="14sp"
                 android:textStyle="bold"
-                android:layout_marginTop="8dp" />
+                android:layout_marginTop="6dp" />
 
             <TextView
                 android:id="@+id/tvSerial"
@@ -89,15 +134,15 @@
                 android:text="Série : -"
                 android:textColor="#CBD5E1"
                 android:textSize="13sp"
-                android:layout_marginTop="6dp" />
+                android:layout_marginTop="4dp" />
 
             <TextView
                 android:id="@+id/tvFcmToken"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Jeton FCM Google : Récupération..."
-                android:textColor="#94A3B8"
-                android:textSize="11sp"
+                android:text="Push Cloud : Connexion WebSocket..."
+                android:textColor="#F59E0B"
+                android:textSize="12sp"
                 android:layout_marginTop="8dp" />
 
             <TextView
@@ -108,7 +153,25 @@
                 android:textColor="#10B981"
                 android:textSize="13sp"
                 android:textStyle="bold"
-                android:layout_marginTop="10dp" />
+                android:layout_marginTop="8dp" />
+
+            <TextView
+                android:id="@+id/tvOverlayStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Superposition écran : Vérification..."
+                android:textColor="#CBD5E1"
+                android:textSize="12sp"
+                android:layout_marginTop="4dp" />
+
+            <TextView
+                android:id="@+id/tvBatteryStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Arrière-plan batterie : Vérification..."
+                android:textColor="#CBD5E1"
+                android:textSize="12sp"
+                android:layout_marginTop="4dp" />
 
             <TextView
                 android:id="@+id/tvGpsCoords"
@@ -126,32 +189,65 @@
         <Button
             android:id="@+id/btnSyncNow"
             android:layout_width="match_parent"
-            android:layout_height="52dp"
-            android:text="FORCER LA SYNCHRONISATION"
+            android:layout_height="50dp"
+            android:text="SYNCHRONISER / REJOINDRE LA FLOTTE"
             android:textColor="#FFFFFF"
             android:textStyle="bold"
             android:backgroundTint="#10B981"
-            android:layout_marginTop="24dp" />
+            android:layout_marginTop="16dp" />
 
         <Button
             android:id="@+id/btnRequestAdmin"
             android:layout_width="match_parent"
-            android:layout_height="52dp"
-            android:text="ACTIVER LES DROITS ADMINISTRATEUR"
+            android:layout_height="48dp"
+            android:text="1. ACTIVER ADMIN APPAREIL (ANTIVOL)"
             android:textColor="#FFFFFF"
             android:textStyle="bold"
             android:backgroundTint="#4F46E5"
-            android:layout_marginTop="12dp"
+            android:layout_marginTop="10dp"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/btnRequestOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:text="2. AUTORISER SUPERPOSITION ÉCRAN"
+            android:textColor="#FFFFFF"
+            android:textStyle="bold"
+            android:backgroundTint="#D97706"
+            android:layout_marginTop="10dp"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/btnRequestPermissions"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:text="3. AUTORISER GPS &amp; NOTIFICATIONS"
+            android:textColor="#FFFFFF"
+            android:textStyle="bold"
+            android:backgroundTint="#0284C7"
+            android:layout_marginTop="10dp"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/btnRequestBattery"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:text="4. DÉSACTIVER RESTRICTION BATTERIE"
+            android:textColor="#FFFFFF"
+            android:textStyle="bold"
+            android:backgroundTint="#475569"
+            android:layout_marginTop="10dp"
             android:visibility="gone" />
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Gestion sécurisée de flotte automobile Bénin.\nLe verrouillage et le déblocage sont pilotés par les airs depuis la plateforme web."
+            android:text="Compatible tout appareil Android (Mode Device Owner ou Protection Standard Admin + Overlay).\nLe verrouillage et le déblocage sont pilotés en temps réel depuis la plateforme web."
             android:textColor="#64748B"
             android:textSize="11sp"
             android:gravity="center"
-            android:layout_marginTop="24dp" />
+            android:layout_marginTop="18dp" />
 
     </LinearLayout>
 

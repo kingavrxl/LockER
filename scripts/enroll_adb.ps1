@@ -1,64 +1,87 @@
-﻿# Script d'enrôlement rapide Device Owner via ADB pour Samsung Galaxy A34 5G
-# Prérequis :
-# 1. Le téléphone doit être sorti d'usine (Factory Reset) OU ne posséder AUCUN compte Google configuré.
-# 2. Le débogage USB doit être activé dans les options pour développeurs.
+﻿# Script d'enrôlement universel via ADB pour tout smartphone ou tablette Android
+# Compatibilité : Android 8.0 à 16 (Samsung, Tecno, Infinix, Xiaomi, Oppo, Pixel, etc.)
+param(
+    [string]$ServerUrl = "https://locker-2nuk.onrender.com"
+)
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "   LockER - Enrôlement Device Owner (Samsung Galaxy A34)  " -ForegroundColor Cyan
+Write-Host "     LockER - Enrôlement Universel ADB (Tout Android)     " -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
-# Vérification de la présence d'un appareil connecté
-$devices = adb devices | Select-String "device$"
-if (-not $devices) {
-    Write-Host "[ERREUR] Aucun appareil Android détecté via ADB." -ForegroundColor Red
-    Write-Host "Veuillez connecter le Samsung A34 5G et autoriser le débogage USB." -ForegroundColor Yellow
+$adbCmd = Get-Command adb -ErrorAction SilentlyContinue
+$adbExe = if ($adbCmd) { $adbCmd.Source } elseif (Test-Path "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe") { "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" } else { $null }
+
+if (-not $adbExe) {
+    Write-Host "[ERREUR] ADB introuvable dans le PATH ni dans %LOCALAPPDATA%\Android\Sdk\platform-tools." -ForegroundColor Red
     Exit 1
 }
 
-Write-Host "[OK] Appareil Samsung détecté." -ForegroundColor Green
+$devices = & $adbExe devices | Select-String "device$"
+if (-not $devices) {
+    Write-Host "[ERREUR] Aucun appareil Android détecté via ADB." -ForegroundColor Red
+    Write-Host "Activez le débogage USB sur le téléphone, branchez le câble et acceptez la clé RSA." -ForegroundColor Yellow
+    Exit 1
+}
+
+Write-Host "[OK] Appareil Android détecté." -ForegroundColor Green
 
 # 1. Installation de l'APK Agent
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $possiblePaths = @(
-    "..\android\app\build\outputs\apk\release\app-release.apk",
-    "..\android\app\build\outputs\apk\debug\app-debug.apk",
-    "app-release.apk",
-    "app-debug.apk"
+    (Join-Path $scriptDir "..\backend\static\app-release.apk"),
+    (Join-Path $scriptDir "..\android\app\build\outputs\apk\release\app-release.apk"),
+    (Join-Path $scriptDir "..\android\app\build\outputs\apk\debug\app-debug.apk"),
+    (Join-Path $scriptDir "app-release.apk"),
+    (Join-Path $scriptDir "app-debug.apk")
 )
 $apkPath = $null
 foreach ($path in $possiblePaths) {
     if (Test-Path $path) {
-        $apkPath = $path
+        $apkPath = (Resolve-Path $path).Path
         break
     }
 }
 
-if (Test-Path $apkPath) {
-    Write-Host "[1/3] Installation de l'APK AgentVerrouillage..." -ForegroundColor Yellow
-    adb install -r -t $apkPath
+if ($apkPath) {
+    Write-Host "[1/4] Installation de l'APK LockER ($apkPath)..." -ForegroundColor Yellow
+    & $adbExe install -r -t $apkPath
 } else {
-    Write-Host "[INFO] APK non trouvé à $apkPath. Assurez-vous que l'application est déjà installée sur l'appareil." -ForegroundColor Yellow
+    Write-Host "[INFO] APK non trouvé localement. Assurez-vous que com.locker.agent est déjà installé." -ForegroundColor Yellow
 }
 
-# 2. Définition du statut Device Owner
-Write-Host "[2/3] Attribution du statut Device Owner à LockER..." -ForegroundColor Yellow
-$dpmOutput = adb shell dpm set-device-owner com.locker.agent/.receiver.LockerDeviceAdminReceiver 2>&1
+# 2. Tentative d'attribution Device Owner (réussit si aucun compte Google/OEM n'est configuré)
+Write-Host "[2/4] Tentative d'activation du mode Device Owner..." -ForegroundColor Yellow
+$dpmOutput = & $adbExe shell dpm set-device-owner com.locker.agent/.receiver.LockerDeviceAdminReceiver 2>&1
 
 if ($dpmOutput -match "Success") {
-    Write-Host "[SUCCÈS] L'application LockER est désormais Device Owner officiel !" -ForegroundColor Green
+    Write-Host "[SUCCÈS] LockER est activé en mode Device Owner complet !" -ForegroundColor Green
 } else {
-    Write-Host "[AVERTISSEMENT] Sortie ADB : $dpmOutput" -ForegroundColor Yellow
-    if ($dpmOutput -match "already have accounts") {
-        Write-Host "[ERREUR] Des comptes (Google, Samsung, WhatsApp) existent déjà sur le téléphone." -ForegroundColor Red
-        Write-Host "Le téléphone DOIT être réinitialisé (Paramètres -> Gestion globale -> Réinitialisation)." -ForegroundColor Red
-        Exit 1
-    }
+    Write-Host "[INFO] Mode Device Owner non activé ($dpmOutput)." -ForegroundColor Yellow
+    Write-Host "       Bascule automatique en mode Standard + Admin + Superposition (sans réinitialisation)." -ForegroundColor Cyan
 }
 
-# 3. Octroi automatique des permissions critiques (Éviter les popups à l'écran)
-Write-Host "[3/3] Configuration des permissions d'arrière-plan..." -ForegroundColor Yellow
-adb shell pm grant com.locker.agent android.permission.CALL_PHONE
-adb shell pm grant com.locker.agent android.permission.READ_PHONE_STATE
+# 3. Octroi automatique de toutes les permissions critiques + Overlay + Batterie
+Write-Host "[3/4] Configuration automatique des permissions et de la superposition..." -ForegroundColor Yellow
+$perms = @(
+    "android.permission.CALL_PHONE",
+    "android.permission.READ_PHONE_STATE",
+    "android.permission.READ_PHONE_NUMBERS",
+    "android.permission.ACCESS_FINE_LOCATION",
+    "android.permission.ACCESS_COARSE_LOCATION",
+    "android.permission.ACCESS_BACKGROUND_LOCATION",
+    "android.permission.POST_NOTIFICATIONS"
+)
+foreach ($perm in $perms) {
+    & $adbExe shell pm grant com.locker.agent $perm 2>$null
+}
+& $adbExe shell appops set com.locker.agent SYSTEM_ALERT_WINDOW allow 2>$null
+& $adbExe shell dumpsys deviceidle whitelist +com.locker.agent 2>$null
+
+# 4. Configuration du serveur Cloud via deep-link et lancement de l'application
+Write-Host "[4/4] Connexion de l'appareil au serveur : $ServerUrl" -ForegroundColor Yellow
+$encodedServer = [System.Uri]::EscapeDataString($ServerUrl.TrimEnd('/'))
+& $adbExe shell am start -a android.intent.action.VIEW -d "locker://enroll?server=$encodedServer" com.locker.agent
 
 Write-Host "==========================================================" -ForegroundColor Green
-Write-Host "   Enrôlement terminé avec succès pour le terminal !       " -ForegroundColor Green
+Write-Host "   Enrôlement terminé ! Vérifiez l'appareil dans LockER.   " -ForegroundColor Green
 Write-Host "==========================================================" -ForegroundColor Green

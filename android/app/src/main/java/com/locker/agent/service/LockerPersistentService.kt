@@ -5,21 +5,32 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
-import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
-import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkManager
+import com.locker.agent.LockerApp
+import com.locker.agent.manager.LockOverlayManager
 import com.locker.agent.manager.LockerPolicyManager
 import com.locker.agent.ui.LockScreenActivity
 import com.locker.agent.util.NetworkConfig
+import com.locker.agent.worker.ServiceWatchdogWorker
 import kotlinx.coroutines.*
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -32,29 +43,78 @@ class LockerPersistentService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private lateinit var policyManager: LockerPolicyManager
     private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS) // 0 pour maintien WebSocket infini
         .pingInterval(30, TimeUnit.SECONDS)
         .build()
 
     private var activeWebSocket: WebSocket? = null
+    @Volatile
     private var isWebSocketConnected = false
+    @Volatile
+    private var freshLocation: Pair<Double, Double>? = null
+    private var lastLocationFixAttemptMs: Long = 0L
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+            if (prefs.getBoolean("is_locked", false) && !LockOverlayManager.isDialerGraceActive()) {
+                val reason = prefs.getString("lock_reason", "Échéance dépassée") ?: "Échéance dépassée"
+                val support = prefs.getString("support_phone", NetworkConfig.getSupportPhone(applicationContext))
+                    ?: NetworkConfig.getSupportPhone(applicationContext)
+                if (!policyManager.isDeviceOwner() && LockOverlayManager.canDrawOverlays(applicationContext)) {
+                    LockOverlayManager.show(applicationContext, reason, support)
+                }
+                ensureLockScreenVisible(reason)
+            }
+        }
+    }
 
     companion object {
         private const val TAG = "LockerDaemon"
         private const val NOTIF_CHANNEL_ID = "locker_service_channel"
         private const val NOTIF_ID = 8888
+        const val ACTION_STATUS_UPDATED = "com.locker.agent.STATUS_UPDATED"
+        const val ACTION_RECONNECT_WS = "com.locker.agent.RECONNECT_WS"
 
         fun start(context: Context) {
+            val appCtx = context.applicationContext
             try {
-                val intent = Intent(context, LockerPersistentService::class.java)
+                val intent = Intent(appCtx, LockerPersistentService::class.java)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
+                    appCtx.startForegroundService(intent)
                 } else {
-                    context.startService(intent)
+                    appCtx.startService(intent)
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "startForegroundService exception: ${e.message}", e)
+                Log.w(TAG, "startForegroundService différé ($e), planification watchdog WorkManager.")
+                try {
+                    val req = OneTimeWorkRequestBuilder<ServiceWatchdogWorker>()
+                        .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                        .build()
+                    WorkManager.getInstance(appCtx).enqueueUniqueWork(
+                        "locker_service_immediate_kick",
+                        ExistingWorkPolicy.REPLACE,
+                        req
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        fun reconnect(context: Context) {
+            val appCtx = context.applicationContext
+            try {
+                val intent = Intent(appCtx, LockerPersistentService::class.java).apply {
+                    action = ACTION_RECONNECT_WS
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appCtx.startForegroundService(intent)
+                } else {
+                    appCtx.startService(intent)
+                }
+            } catch (e: Exception) {
+                start(appCtx)
             }
         }
     }
@@ -68,43 +128,75 @@ class LockerPersistentService : Service() {
             val notification = buildForegroundNotification()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
-                    NOTIF_ID, 
-                    notification, 
-                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    NOTIF_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                 )
             } else {
                 startForeground(NOTIF_ID, notification)
             }
 
-            if (policyManager.isDeviceOwner() && com.locker.agent.LockerApp.isDeviceProvisioned(this)) {
+            if (policyManager.isDeviceOwner() && LockerApp.isDeviceProvisioned(this)) {
                 policyManager.setupDeviceOwnerPolicies()
             }
 
-            // Démarrage des liaisons Cloud Native
+            val screenFilter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            ContextCompat.registerReceiver(this, screenReceiver, screenFilter, ContextCompat.RECEIVER_EXPORTED)
+
             startCloudWebSocketConnection()
             startPeriodicHeartbeatLoop()
+            startLockWatchdogLoop()
             Log.i(TAG, "LockerPersistentService actif en premier plan permanent (100% Native Cloud Push).")
         } catch (e: Exception) {
             Log.e(TAG, "Erreur critique dans onCreate service: ${e.message}", e)
         }
     }
 
+    private fun updateWsState(connected: Boolean) {
+        isWebSocketConnected = connected
+        getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("ws_connected", connected)
+            .apply()
+        sendBroadcast(Intent(ACTION_STATUS_UPDATED).setPackage(packageName))
+    }
+
     private fun startCloudWebSocketConnection() {
         serviceScope.launch {
             while (isActive) {
                 try {
-                    val imei = resolveImei()
                     val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
-                    val token = prefs.getString("device_auth_token", "") ?: ""
+                    if (prefs.getBoolean("server_removed", false)) {
+                        updateWsState(false)
+                        delay(15000)
+                        continue
+                    }
+
+                    var token = prefs.getString("device_auth_token", "") ?: ""
+                    if (token.isBlank()) {
+                        val reg = LockerApp.registerDeviceSync(applicationContext)
+                        token = reg.authToken
+                        if (!reg.success || token.isBlank()) {
+                            updateWsState(false)
+                            delay(6000)
+                            continue
+                        }
+                    }
+
+                    val imei = LockerApp.resolveDeviceImei(applicationContext)
                     val wsUrl = NetworkConfig.getWebSocketUrl(applicationContext, imei, token)
 
                     Log.i(TAG, "Connexion WebSocket Cloud vers : $wsUrl")
                     val request = Request.Builder().url(wsUrl).build()
+                    var socketAlive = true
 
                     val listener = object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: Response) {
-                            isWebSocketConnected = true
                             activeWebSocket = webSocket
+                            updateWsState(true)
                             Log.i(TAG, "✓ Liaison WebSocket Cloud sub-50ms établie avec succès !")
                         }
 
@@ -138,30 +230,36 @@ class LockerPersistentService : Service() {
                         }
 
                         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                            isWebSocketConnected = false
+                            socketAlive = false
+                            updateWsState(false)
                         }
 
                         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                            isWebSocketConnected = false
+                            socketAlive = false
+                            updateWsState(false)
                         }
 
                         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                            isWebSocketConnected = false
+                            socketAlive = false
+                            updateWsState(false)
+                            if (response?.code == 403 || response?.code == 404) {
+                                prefs.edit().remove("device_auth_token").apply()
+                            }
                             Log.d(TAG, "Déconnexion WebSocket Cloud : ${t.message}. Reconnexion automatique...")
                         }
                     }
 
-                    client.newWebSocket(request, listener)
+                    activeWebSocket = client.newWebSocket(request, listener)
 
-                    // Surveiller la vie du socket
-                    while (isActive && isWebSocketConnected) {
-                        delay(10000)
+                    while (isActive && socketAlive) {
+                        delay(5000)
                     }
                 } catch (e: Exception) {
+                    updateWsState(false)
                     Log.d(TAG, "Erreur boucle WebSocket: ${e.message}")
                 }
 
-                delay(5000) // Reconnexion après 5 secondes si déconnecté
+                delay(5000)
             }
         }
     }
@@ -170,55 +268,86 @@ class LockerPersistentService : Service() {
         serviceScope.launch {
             while (isActive) {
                 try {
-                    val imei = resolveImei()
                     val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
-                    val token = prefs.getString("device_auth_token", "") ?: ""
-                    val batteryLevel = getBatteryLevel()
-                    val loc = fetchCurrentLocation()
-                    val androidId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: ""
+                    if (!prefs.getBoolean("server_removed", false)) {
+                        requestSingleLocationIfNeeded()
 
-                    val json = JSONObject().apply {
-                        put("imei", imei)
-                        put("android_id", androidId)
-                        put("device_token", token)
-                        put("battery_level", batteryLevel)
-                        put("is_network_connected", true)
-                        if (loc != null) {
-                            put("latitude", loc.first)
-                            put("longitude", loc.second)
-                        }
-                    }
+                        val imei = LockerApp.resolveDeviceImei(applicationContext)
+                        val token = prefs.getString("device_auth_token", "") ?: ""
+                        if (token.isBlank()) {
+                            LockerApp.registerDeviceSync(applicationContext)
+                        } else {
+                            val telemetry = LockerApp.collectTelemetry(applicationContext)
+                            val activeLat = telemetry.latitude ?: freshLocation?.first
+                            val activeLon = telemetry.longitude ?: freshLocation?.second
+                            val androidId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: ""
 
-                    val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-                    val request = Request.Builder()
-                        .url(NetworkConfig.getHeartbeatUrl(applicationContext))
-                        .post(body)
-                        .build()
-
-                    val response = client.newCall(request).execute()
-                    if (response.isSuccessful) {
-                        val responseBody = response.body?.string()
-                        if (!responseBody.isNullOrBlank()) {
-                            val respJson = JSONObject(responseBody)
-                            val isLockedOnServer = respJson.optBoolean("is_locked", false)
-                            val lockReason = respJson.optString("lock_reason", "Échéance journalière dépassée (≥ 3 jours)")
-                            val supportPhone = respJson.optString("support_phone", NetworkConfig.getSupportPhone(applicationContext))
-                            val isCurrentlyLocked = prefs.getBoolean("is_locked", false)
-
-                            val returnedToken = respJson.optString("auth_token", "")
-                            if (returnedToken.isNotBlank() && returnedToken != token) {
-                                prefs.edit().putString("device_auth_token", returnedToken).apply()
+                            val json = JSONObject().apply {
+                                put("imei", imei)
+                                put("android_id", androidId)
+                                put("device_token", token)
+                                put("battery_level", telemetry.batteryLevel)
+                                put("is_network_connected", telemetry.isNetworkConnected)
+                                telemetry.networkOperator?.let { put("network_operator", it) }
+                                telemetry.wifiSsid?.let { put("wifi_ssid", it) }
+                                telemetry.localIp?.let { put("ip_address", it) }
+                                if (activeLat != null && activeLon != null) {
+                                    put("latitude", activeLat)
+                                    put("longitude", activeLon)
+                                }
                             }
 
-                            if (isLockedOnServer) {
-                                if (!isCurrentlyLocked) {
-                                    Log.w(TAG, "VERROUILLAGE CONFIRMÉ PAR LE SERVEUR CLOUD")
-                                    policyManager.lockDevice(reason = lockReason, supportPhone = supportPhone)
+                            val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+                            val request = Request.Builder()
+                                .url(NetworkConfig.getHeartbeatUrl(applicationContext))
+                                .post(body)
+                                .build()
+
+                            client.newCall(request).execute().use { response ->
+                                if (response.isSuccessful) {
+                                    val responseBody = response.body?.string()
+                                    if (!responseBody.isNullOrBlank()) {
+                                        val respJson = JSONObject(responseBody)
+                                        val isLockedOnServer = respJson.optBoolean("is_locked", false)
+                                        val lockReason = respJson.optString("lock_reason", "Échéance journalière dépassée (≥ 3 jours)")
+                                        val supportPhone = respJson.optString("support_phone", NetworkConfig.getSupportPhone(applicationContext))
+                                        val leaseExpires = respJson.optString("lease_expires_at", "")
+                                        val returnedImei = respJson.optString("imei", "")
+                                        val returnedToken = respJson.optString("auth_token", "")
+                                        val isCurrentlyLocked = prefs.getBoolean("is_locked", false)
+
+                                        val editor = prefs.edit()
+                                        if (returnedImei.isNotBlank()) editor.putString("assigned_imei", returnedImei)
+                                        if (returnedToken.isNotBlank() && returnedToken != token) editor.putString("device_auth_token", returnedToken)
+                                        if (leaseExpires.isNotBlank()) editor.putString("lease_expires_at", leaseExpires)
+                                        editor.apply()
+
+                                        if (isLockedOnServer) {
+                                            if (!isCurrentlyLocked) {
+                                                Log.w(TAG, "VERROUILLAGE CONFIRMÉ PAR LE SERVEUR CLOUD")
+                                                policyManager.lockDevice(reason = lockReason, supportPhone = supportPhone)
+                                            }
+                                            if (!LockOverlayManager.isDialerGraceActive()) {
+                                                if (!policyManager.isDeviceOwner() && LockOverlayManager.canDrawOverlays(applicationContext)) {
+                                                    LockOverlayManager.show(applicationContext, lockReason, supportPhone)
+                                                }
+                                                ensureLockScreenVisible(lockReason)
+                                            }
+                                        } else if (isCurrentlyLocked) {
+                                            Log.i(TAG, "DÉVERROUILLAGE CONFIRMÉ PAR LE SERVEUR CLOUD")
+                                            policyManager.unlockDevice()
+                                        }
+                                    }
+                                } else if (response.code == 404) {
+                                    Log.w(TAG, "Terminal supprimé côté serveur (404). Attente de ré-enrôlement.")
+                                    prefs.edit()
+                                        .remove("device_auth_token")
+                                        .remove("assigned_imei")
+                                        .putBoolean("server_removed", true)
+                                        .apply()
+                                    activeWebSocket?.close(1000, "Device removed")
+                                    updateWsState(false)
                                 }
-                                ensureLockScreenVisible(lockReason)
-                            } else if (!isLockedOnServer && isCurrentlyLocked) {
-                                Log.i(TAG, "DÉVERROUILLAGE CONFIRMÉ PAR LE SERVEUR CLOUD")
-                                policyManager.unlockDevice()
                             }
                         }
                     }
@@ -226,16 +355,60 @@ class LockerPersistentService : Service() {
                     Log.d(TAG, "Ping heartbeat HTTP exception: ${e.message}")
                 }
 
-                // Vérifier la persistance du verrouillage local
-                val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
-                if (prefs.getBoolean("is_locked", false)) {
-                    ensureLockScreenVisible(prefs.getString("lock_reason", "Échéance dépassée") ?: "Échéance dépassée")
-                }
-
-                // Intervalle optimisé : 45 secondes si WebSocket est actif, 15 secondes si hors ligne
                 val interval = if (isWebSocketConnected) 45000L else 15000L
                 delay(interval)
             }
+        }
+    }
+
+    private fun startLockWatchdogLoop() {
+        serviceScope.launch {
+            while (isActive) {
+                val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+                val isLocked = prefs.getBoolean("is_locked", false)
+                if (isLocked && !LockOverlayManager.isDialerGraceActive()) {
+                    val reason = prefs.getString("lock_reason", "Échéance dépassée") ?: "Échéance dépassée"
+                    val support = prefs.getString("support_phone", NetworkConfig.getSupportPhone(applicationContext))
+                        ?: NetworkConfig.getSupportPhone(applicationContext)
+                    if (!policyManager.isDeviceOwner() && LockOverlayManager.canDrawOverlays(applicationContext)) {
+                        LockOverlayManager.show(applicationContext, reason, support)
+                    }
+                    if (!LockScreenActivity.isForegroundVisible) {
+                        ensureLockScreenVisible(reason)
+                    }
+                    delay(1500)
+                } else {
+                    delay(5000)
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun requestSingleLocationIfNeeded() {
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastLocationFixAttemptMs < 120_000L) return
+        lastLocationFixAttemptMs = nowMs
+
+        try {
+            val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+            val provider = when {
+                lm.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
+                lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
+                else -> return
+            }
+            @Suppress("DEPRECATION")
+            lm.requestSingleUpdate(provider, object : LocationListener {
+                override fun onLocationChanged(location: Location) {
+                    freshLocation = Pair(location.latitude, location.longitude)
+                }
+                @Deprecated("Deprecated in Java")
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                override fun onProviderEnabled(provider: String) {}
+                override fun onProviderDisabled(provider: String) {}
+            }, Looper.getMainLooper())
+        } catch (e: Exception) {
+            Log.d(TAG, "requestSingleLocationIfNeeded: ${e.message}")
         }
     }
 
@@ -252,43 +425,14 @@ class LockerPersistentService : Service() {
         }
     }
 
-    private fun resolveImei(): String {
-        return com.locker.agent.LockerApp.resolveDeviceImei(applicationContext)
-    }
-
-    private fun getBatteryLevel(): Int {
-        val batteryStatus: Intent? = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level: Int = batteryStatus?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale: Int = batteryStatus?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-        return if (level >= 0 && scale > 0) (level * 100) / scale else 100
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun fetchCurrentLocation(): Pair<Double, Double>? {
-        try {
-            val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
-            var bestLoc: Location? = null
-
-            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                bestLoc = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-            }
-            if (bestLoc == null && lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                bestLoc = lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-            }
-            if (bestLoc == null && lm.isProviderEnabled(LocationManager.PASSIVE_PROVIDER)) {
-                bestLoc = lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER)
-            }
-
-            if (bestLoc != null) {
-                return Pair(bestLoc.latitude, bestLoc.longitude)
-            }
-        } catch (e: Exception) {
-            Log.d(TAG, "fetchCurrentLocation: ${e.message}")
-        }
-        return null
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_RECONNECT_WS) {
+            try {
+                activeWebSocket?.close(1000, "Reconnect requested")
+            } catch (_: Exception) {
+            }
+            updateWsState(false)
+        }
         return START_STICKY
     }
 
@@ -321,13 +465,16 @@ class LockerPersistentService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        try {
+            unregisterReceiver(screenReceiver)
+        } catch (_: Exception) {
+        }
         serviceScope.cancel()
         try {
             activeWebSocket?.close(1000, "Service destroyed")
-        } catch (e: Exception) {
-            // Ignorer
+        } catch (_: Exception) {
         }
-        val broadcastIntent = Intent("com.locker.agent.RESTART_DAEMON")
-        sendBroadcast(broadcastIntent)
+        updateWsState(false)
+        LockerApp.scheduleBackgroundWorkers(applicationContext)
     }
 }

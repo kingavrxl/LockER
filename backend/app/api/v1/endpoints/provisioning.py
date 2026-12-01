@@ -6,6 +6,8 @@ from fastapi.responses import Response
 
 from app.core.config import settings
 from app.services.provisioning_qr import (
+    build_deep_link_url,
+    build_install_url,
     build_provisioning_payload,
     compute_apk_info,
     find_apk_path,
@@ -104,6 +106,52 @@ async def get_provisioning_qr_png(
         wifi_hidden=wifi_hidden,
     )
     png_bytes = render_provisioning_qr_png(serialize_provisioning_payload(payload))
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
+
+
+@router.get("/install-info")
+async def get_install_info(
+    request: Request,
+    server_url: Optional[str] = Query(None, description="URL racine du serveur LockER"),
+):
+    """
+    Retourne les liens d'installation directe et de configuration automatique
+    pour n'importe quel smartphone ou tablette Android déjà configuré (sans réinitialisation).
+    """
+    apk_path = find_apk_path()
+    if not apk_path:
+        raise HTTPException(status_code=404, detail="L'APK LockER (app-release.apk) est introuvable sur le serveur.")
+
+    apk_info = compute_apk_info(apk_path)
+    resolved_url = _resolve_server_url(request, server_url)
+    return {
+        "mode": "DIRECT_INSTALL_UNIVERSAL",
+        "server_url": resolved_url,
+        "install_url": build_install_url(resolved_url),
+        "apk_download_url": f"{resolved_url}/download/app-release.apk",
+        "deep_link_url": build_deep_link_url(resolved_url, settings.SUPPORT_PHONE_NUMBER),
+        "apk_filename": apk_info["filename"],
+        "apk_size_bytes": apk_info["size_bytes"],
+        "apk_checksum_sha256_b64url": apk_info["sha256_b64url"],
+    }
+
+
+@router.api_route("/install-qr.png", methods=["GET", "HEAD"])
+async def get_install_qr_png(
+    request: Request,
+    server_url: Optional[str] = Query(None, description="URL racine du serveur LockER"),
+):
+    """
+    Génère un QR Code standard (URL) scannable avec l'appareil photo de n'importe quel téléphone
+    pour ouvrir la page d'installation directe /install sans réinitialisation.
+    """
+    resolved_url = _resolve_server_url(request, server_url)
+    install_url = build_install_url(resolved_url)
+    png_bytes = render_provisioning_qr_png(install_url)
     return Response(
         content=png_bytes,
         media_type="image/png",

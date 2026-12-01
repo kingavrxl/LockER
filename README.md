@@ -1,6 +1,6 @@
-# LockER — Plateforme de Gestion & Verrouillage à Distance (Samsung Galaxy A34 5G)
+# LockER — Plateforme Universelle de Gestion & Verrouillage Android
 
-Plateforme de gestion de flotte et de verrouillage à distance (Device Owner / MDM) pour 20 téléphones **Samsung Galaxy A34 5G** attribués en crédit-bail à des conducteurs au **Bénin**.
+Plateforme de gestion de flotte et de verrouillage à distance (Device Owner / MDM + Mode Universel Admin/Overlay) compatible avec **tout smartphone ou tablette Android 8.0 à 16** (Samsung, Tecno, Infinix, Itel, Xiaomi, Oppo, Pixel, etc.) au **Bénin**.
 
 ---
 
@@ -70,19 +70,24 @@ Le tableau de bord est accessible sur : `http://localhost:3000`
 
 ---
 
-## 📱 Enrôlement des Samsung Galaxy A34 5G
+## 📱 Enrôlement de N'importe Quel Appareil Android
 
-### Méthode 1 : Par QR Code Android Enterprise (Recommandé en production)
+### Méthode 1 : Installation Directe sans Réinitialisation (Tout Appareil)
+1. Dans le Dashboard (**+ Ajouter un Téléphone** -> onglet **Tout Appareil**), scannez le QR Code avec la caméra du téléphone cible (ou ouvrez `/install`).
+2. Téléchargez et installez `app-release.apk` (Android 8.0+).
+3. Appuyez sur **Connecter l'application au serveur** (ou ouvrez **LockER Agent**) puis activez **Admin Appareil**, **Superposition d'écran** et les autorisations affichées.
+
+### Méthode 2 : Par QR Code Android Enterprise 7-Taps (Téléphone Neuf / Réinitialisé — Device Owner)
 1. Allumer un téléphone neuf ou réinitialisé en sortie d'usine sur l'écran **"Bienvenue"**.
 2. **Tapoter 7 fois rapidement** (6 à 7 fois selon le modèle) sur un espace vide de l'écran de bienvenue pour ouvrir le lecteur QR Android Enterprise.
-3. Connecter le Wi-Fi (ou utiliser les données mobiles / Wi-Fi préconfiguré dans le QR) et scanner le QR Code affiché dans le Dashboard (**+ Ajouter un Téléphone**) ou généré par :
+3. Connecter le Wi-Fi (ou utiliser les données mobiles / Wi-Fi préconfiguré dans le QR) et scanner le QR Code affiché dans le Dashboard (**+ Ajouter un Téléphone** -> **7-Taps Usine**) ou généré par :
    ```bash
    python scripts/generate_qr_provisioning.py
    ```
 4. Android télécharge `app-release.apk`, vérifie son empreinte SHA-256, active automatiquement LockER en `Device Owner` (`GET_PROVISIONING_MODE` / `ADMIN_POLICY_COMPLIANCE`) et enrôle le téléphone sur la plateforme Cloud.
 
-### Méthode 2 : Par câble USB (ADB)
-1. Activer le débogage USB sur le téléphone (sans compte Google configuré).
+### Méthode 3 : Par câble USB (ADB — Universel)
+1. Activer le débogage USB sur le téléphone.
 2. Brancher le téléphone à l'ordinateur.
 3. Exécuter le script :
    ```powershell

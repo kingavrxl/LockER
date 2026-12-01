@@ -5,13 +5,18 @@ import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.locker.agent.manager.LockerPolicyManager
+import com.locker.agent.service.LockerPersistentService
+import com.locker.agent.util.NetworkConfig
 import java.time.Instant
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
 
 /**
  * Surveillance hors-ligne :
  * Exécuté périodiquement par WorkManager.
  * Si le téléphone est coupé d'Internet depuis plus de 72 heures et que le bail expire,
- * le téléphone est automatiquement verrouillé en local sans dépendre de FCM.
+ * le téléphone est automatiquement verrouillé en local.
  */
 class OfflineLeaseWorker(
     appContext: Context,
@@ -20,24 +25,36 @@ class OfflineLeaseWorker(
 
     companion object {
         private const val TAG = "OfflineLeaseWorker"
+
+        fun parseLeaseInstant(raw: String): Instant {
+            return try {
+                Instant.parse(raw)
+            } catch (_: Exception) {
+                try {
+                    OffsetDateTime.parse(raw).toInstant()
+                } catch (_: Exception) {
+                    LocalDateTime.parse(raw).toInstant(ZoneOffset.UTC)
+                }
+            }
+        }
     }
 
     override suspend fun doWork(): Result {
-        val prefs = applicationContext.getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+        val ctx = applicationContext
+        val prefs = ctx.getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
         val leaseExpiryStr = prefs.getString("lease_expires_at", null)
         val isLocked = prefs.getBoolean("is_locked", false)
 
         if (leaseExpiryStr != null && !isLocked) {
             try {
-                val expiry = Instant.parse(leaseExpiryStr)
+                val expiry = parseLeaseInstant(leaseExpiryStr)
                 val now = Instant.now()
 
                 if (now.isAfter(expiry)) {
                     Log.w(TAG, "Le bail de validité locale a expiré (> 72h hors-ligne). Verrouillage forcé.")
-                    val policyManager = LockerPolicyManager(applicationContext)
-                    policyManager.lockDevice(
+                    LockerPolicyManager(ctx).lockDevice(
                         reason = "Bail hors-ligne expiré (> 72h sans contact avec le serveur)",
-                        supportPhone = com.locker.agent.util.NetworkConfig.getSupportPhone(applicationContext)
+                        supportPhone = NetworkConfig.getSupportPhone(ctx)
                     )
                 }
             } catch (e: Exception) {
@@ -45,6 +62,7 @@ class OfflineLeaseWorker(
             }
         }
 
+        LockerPersistentService.start(ctx)
         return Result.success()
     }
 }

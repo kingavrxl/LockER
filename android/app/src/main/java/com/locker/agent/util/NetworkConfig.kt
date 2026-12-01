@@ -3,6 +3,7 @@ package com.locker.agent.util
 import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import android.util.Log
@@ -21,6 +22,45 @@ object NetworkConfig {
             clean = clean.substring(0, clean.length - "/api/v1".length).removeSuffix("/")
         }
         return clean
+    }
+
+    fun isValidServerUrl(url: String): Boolean {
+        val clean = normalizeServerUrl(url)
+        val parsed = try { Uri.parse(clean) } catch (e: Exception) { null } ?: return false
+        val scheme = parsed.scheme?.lowercase()
+        return (scheme == "https" || scheme == "http") && !parsed.host.isNullOrBlank()
+    }
+
+    fun applyFromDeepLink(context: Context, data: Uri?): Boolean {
+        if (data == null) return false
+        val server = data.getQueryParameter("server")
+            ?: data.getQueryParameter("server_url")
+            ?: data.getQueryParameter("api_url")
+        val support = data.getQueryParameter("support")
+            ?: data.getQueryParameter("support_phone")
+
+        var updated = false
+        if (!server.isNullOrBlank() && isValidServerUrl(server)) {
+            val prev = getServerUrl(context)
+            val next = normalizeServerUrl(server)
+            setServerUrl(context, next)
+            if (prev != next) {
+                // Nouveau serveur : réinitialiser le jeton d'authentification pour enrôlement propre
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove("device_auth_token")
+                    .remove("assigned_imei")
+                    .putBoolean("server_removed", false)
+                    .apply()
+            }
+            updated = true
+            Log.i(TAG, "Server URL configurée via deep-link : ${getServerUrl(context)}")
+        }
+        if (!support.isNullOrBlank()) {
+            setSupportPhone(context, support)
+            updated = true
+        }
+        return updated
     }
 
     fun getServerUrl(context: Context): String {

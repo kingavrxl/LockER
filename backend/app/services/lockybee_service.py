@@ -2,7 +2,7 @@ import logging
 import re
 import os
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, update
@@ -33,9 +33,12 @@ class LockybeeService:
         """
         Audit en bonne et due forme de l'intégrité de la plateforme LockER.
         """
-        now = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
         offline_threshold_24h = now - timedelta(hours=24)
         offline_threshold_72h = now - timedelta(hours=72)
+
+        def _to_naive(dt: datetime) -> datetime:
+            return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo else dt
 
         drivers_res = await db.execute(select(Driver))
         drivers = drivers_res.scalars().all()
@@ -56,8 +59,8 @@ class LockybeeService:
         overdue_devices = [d for d in drivers if d.current_status in (PaymentStatusEnum.OVERDUE_1, PaymentStatusEnum.OVERDUE_2)]
         locked_devices = [d for d in drivers if d.current_status == PaymentStatusEnum.LOCKED]
 
-        offline_devices_24h = [d for d in devices if d.last_heartbeat and d.last_heartbeat < offline_threshold_24h]
-        critical_offline_72h = [d for d in devices if d.last_heartbeat and d.last_heartbeat < offline_threshold_72h]
+        offline_devices_24h = [d for d in devices if d.last_heartbeat and _to_naive(d.last_heartbeat) < offline_threshold_24h]
+        critical_offline_72h = [d for d in devices if d.last_heartbeat and _to_naive(d.last_heartbeat) < offline_threshold_72h]
         low_battery_devices = [d for d in devices if d.battery_level is not None and d.battery_level <= 15]
         active_gps_devices = [d for d in devices if d.latitude is not None and d.longitude is not None]
 

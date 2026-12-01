@@ -10,6 +10,10 @@ class DeviceRegisterRequest(BaseModel):
     model: Optional[str] = "Smartphone Android"
     app_version: Optional[str] = "1.0.0"
     device_token: Optional[str] = None
+    driver_name: Optional[str] = None
+    driver_phone: Optional[str] = None
+    vehicle_plate: Optional[str] = None
+    device_mode: Optional[str] = None
     latitude: Optional[float] = None
     longitude: Optional[float] = None
     ip_address: Optional[str] = None

@@ -1,11 +1,14 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, delete, update
 from typing import List
 from app.core.database import get_db
 from app.core.auth import verify_admin_api_key
 from app.models.driver import Driver
 from app.models.device import Device
+from app.models.payment import Payment
+from app.models.audit_log import AuditLog
+from app.models.payment_schedule import PaymentScheduleRule
 from app.schemas.driver import DriverCreate, DriverOut, DriverUpdate
 
 router = APIRouter(prefix="/drivers", tags=["Drivers"])
@@ -85,10 +88,19 @@ async def delete_driver(
     if not driver:
         raise HTTPException(status_code=404, detail="Conducteur non trouvé.")
 
-    # Dissocier les appareils liés
-    dev_res = await db.execute(select(Device).where(Device.driver_id == driver_id))
-    for dev in dev_res.scalars().all():
-        dev.driver_id = None
+    # Nettoyer les dépendances pour éviter les erreurs FK PostgreSQL et les appareils orphelins
+    await db.execute(
+        update(PaymentScheduleRule)
+        .where(PaymentScheduleRule.driver_id == driver_id)
+        .values(driver_id=None)
+    )
+    await db.execute(
+        update(AuditLog)
+        .where(AuditLog.driver_id == driver_id)
+        .values(driver_id=None)
+    )
+    await db.execute(delete(Payment).where(Payment.driver_id == driver_id))
+    await db.execute(delete(Device).where(Device.driver_id == driver_id))
 
     await db.delete(driver)
     await db.commit()

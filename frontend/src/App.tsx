@@ -59,15 +59,30 @@ export function App() {
   const [editingDriver, setEditingDriver] = useState<Driver | null>(null);
   const [selectedDriverForAction, setSelectedDriverForAction] = useState<Driver | null>(null);
 
-  // Dynamic API URL
-  const defaultApi = (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'))
-    ? 'http://localhost:8000'
-    : 'https://locker-2nuk.onrender.com';
+  // Dynamic API URL (s'adapte automatiquement à l'origine active : Render Cloud, VPS ou réseau local)
+  const getDefaultApiUrl = () => {
+    if (typeof window === 'undefined') return 'https://locker-2nuk.onrender.com';
+    const { protocol, hostname, port, origin } = window.location;
+    if (port === '3000' || port === '5173') {
+      return `${protocol}//${hostname}:8000`;
+    }
+    if (origin && origin !== 'null') {
+      return origin;
+    }
+    return 'https://locker-2nuk.onrender.com';
+  };
+
+  const defaultApi = getDefaultApiUrl();
 
   const getInitialApi = () => {
     if (typeof window === 'undefined') return defaultApi;
     const stored = localStorage.getItem('locker_api_url');
-    if (!stored || stored.includes('locker-backend-api') || (stored.includes('localhost') && window.location.hostname !== 'localhost') || (stored.startsWith('http://') && window.location.protocol === 'https:')) {
+    if (
+      !stored ||
+      stored.includes('locker-backend-api') ||
+      (stored.includes('localhost') && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') ||
+      (stored.startsWith('http://') && window.location.protocol === 'https:')
+    ) {
       localStorage.setItem('locker_api_url', defaultApi);
       return defaultApi;
     }

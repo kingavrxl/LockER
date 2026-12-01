@@ -3,6 +3,7 @@ package com.locker.agent.ui
 import android.app.Activity
 import android.os.Bundle
 import android.util.Log
+import androidx.work.BackoffPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
@@ -38,6 +39,7 @@ class AdminPolicyComplianceActivity : Activity() {
             try {
                 val postWork = OneTimeWorkRequestBuilder<PostProvisioningWorker>()
                     .setInitialDelay(5, TimeUnit.SECONDS)
+                    .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
                     .build()
                 WorkManager.getInstance(applicationContext).enqueueUniqueWork(
                     "locker_post_provisioning",

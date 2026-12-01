@@ -4,6 +4,7 @@ import io
 import json
 import os
 from typing import Any, Dict, Optional
+from urllib.parse import quote
 
 import qrcode
 
@@ -113,6 +114,17 @@ def build_provisioning_payload(
 
 def serialize_provisioning_payload(payload: Dict[str, Any]) -> str:
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+
+
+def build_install_url(server_url: str) -> str:
+    clean_base = normalize_server_base_url(server_url)
+    return f"{clean_base}/install?server_url={quote(clean_base, safe='')}"
+
+
+def build_deep_link_url(server_url: str, support_phone: Optional[str] = None) -> str:
+    clean_base = normalize_server_base_url(server_url)
+    phone = (support_phone or settings.SUPPORT_PHONE_NUMBER).strip()
+    return f"locker://enroll?server={quote(clean_base, safe='')}&support={quote(phone, safe='')}"
 
 
 def render_provisioning_qr_png(payload_json: str) -> bytes:

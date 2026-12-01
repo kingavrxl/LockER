@@ -1,10 +1,12 @@
+import html
 import logging
 import os
 import secrets
 from contextlib import asynccontextmanager
 from typing import Optional
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Query
-from fastapi.responses import FileResponse, JSONResponse
+from urllib.parse import urlparse
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, Query
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
@@ -14,8 +16,14 @@ from app.core.database import engine, Base, AsyncSessionLocal
 from app.models.device import Device
 from app.models.payment_schedule import PaymentScheduleRule
 from app.api.v1.endpoints import drivers, devices, lock, webhooks, lockybee, rules, provisioning
+from app.api.v1.endpoints.devices import resolve_target_device
 from app.services.cloud_push_hub import CloudPushHub
-from app.services.provisioning_qr import find_apk_path
+from app.services.provisioning_qr import (
+    build_deep_link_url,
+    compute_apk_info,
+    find_apk_path,
+    normalize_server_base_url,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("LockER")
@@ -79,10 +87,10 @@ async def device_websocket_endpoint(
     Permet de verrouiller ou déverrouiller instantanément en sub-50ms.
     """
     clean_imei = imei.strip()
+    canonical_imei = clean_imei
     # Vérification d'authentification matérielle
     async with AsyncSessionLocal() as session:
-        res = await session.execute(select(Device).where(Device.imei == clean_imei))
-        device = res.scalars().first()
+        device = await resolve_target_device(session, clean_imei)
         if not device:
             await websocket.close(code=1008, reason="Terminal non enregistré")
             return
@@ -94,19 +102,20 @@ async def device_websocket_endpoint(
             ):
                 await websocket.close(code=1008, reason="Token matériel invalide")
                 return
+        canonical_imei = device.imei
 
     await websocket.accept()
-    await CloudPushHub.register_socket(clean_imei, websocket)
+    await CloudPushHub.register_socket(canonical_imei, websocket)
     try:
         while True:
             # Réception du heartbeat et keepalive périodique
             data = await websocket.receive_text()
-            await websocket.send_json({"status": "ack", "imei": clean_imei})
+            await websocket.send_json({"status": "ack", "imei": canonical_imei})
     except WebSocketDisconnect:
-        await CloudPushHub.unregister_socket(clean_imei, websocket)
+        await CloudPushHub.unregister_socket(canonical_imei, websocket)
     except Exception as e:
-        logger.warning(f"Erreur WebSocket {clean_imei}: {e}")
-        await CloudPushHub.unregister_socket(clean_imei, websocket)
+        logger.warning(f"Erreur WebSocket {canonical_imei}: {e}")
+        await CloudPushHub.unregister_socket(canonical_imei, websocket)
 
 
 # =========================================================================
@@ -141,6 +150,95 @@ async def download_apk():
     if apk_path:
         return FileResponse(apk_path, media_type="application/vnd.android.package-archive", filename="app-release.apk")
     raise HTTPException(status_code=404, detail="L'APK n'est pas encore compilé.")
+
+
+def _resolve_public_base_url(request: Request, server_url: Optional[str] = None) -> str:
+    if server_url and server_url.strip():
+        clean = normalize_server_base_url(server_url)
+        parsed = urlparse(clean)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            return clean
+    forwarded_proto = request.headers.get("x-forwarded-proto")
+    forwarded_host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+    if forwarded_host:
+        scheme = forwarded_proto.split(",")[0].strip() if forwarded_proto else request.url.scheme
+        return f"{scheme}://{forwarded_host}".rstrip("/")
+    return normalize_server_base_url(str(request.base_url))
+
+
+@app.get("/install", response_class=HTMLResponse, tags=["Mobile Enrollment"])
+@app.get("/enroll", response_class=HTMLResponse, tags=["Mobile Enrollment"])
+async def mobile_install_page(request: Request, server_url: Optional[str] = Query(None)):
+    """
+    Page d'installation et de connexion rapide optimisée pour mobile.
+    Permet d'ajouter LockER sur n'importe quel smartphone ou tablette Android déjà configuré.
+    """
+    resolved_url = _resolve_public_base_url(request, server_url)
+    apk_path = find_apk_path()
+    size_label = "APK Android"
+    if apk_path:
+        info = compute_apk_info(apk_path)
+        size_mb = info["size_bytes"] / (1024 * 1024)
+        size_label = f"{size_mb:.1f} Mo"
+
+    apk_url = f"{resolved_url}/download/app-release.apk"
+    deep_link = build_deep_link_url(resolved_url, settings.SUPPORT_PHONE_NUMBER)
+
+    safe_server = html.escape(resolved_url, quote=True)
+    safe_apk = html.escape(apk_url, quote=True)
+    safe_deep_link = html.escape(deep_link, quote=True)
+    safe_size = html.escape(size_label, quote=True)
+
+    page = f"""<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Installer LockER Agent</title>
+  <style>
+    body {{ margin:0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:#070D1E; color:#F8FAFC; padding:20px; }}
+    .card {{ max-width:440px; margin:16px auto; background:#0B152B; border:1px solid #1E3A5F; border-radius:24px; padding:24px; box-shadow:0 20px 50px rgba(0,0,0,.45); }}
+    .badge {{ display:inline-block; padding:6px 12px; border-radius:999px; background:rgba(16,185,129,.15); border:1px solid rgba(16,185,129,.35); color:#34D399; font-size:11px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; }}
+    h1 {{ font-size:22px; margin:14px 0 6px; }}
+    p {{ font-size:13px; color:#94A3B8; line-height:1.5; margin:0 0 18px; }}
+    .btn {{ display:block; width:100%; box-sizing:border-box; text-align:center; padding:15px 18px; border-radius:14px; font-weight:800; font-size:14px; text-decoration:none; margin-bottom:12px; border:none; cursor:pointer; }}
+    .btn-primary {{ background:linear-gradient(90deg,#10B981,#0D9488); color:#FFFFFF; }}
+    .btn-secondary {{ background:#16284F; color:#34D399; border:1px solid #2A457A; }}
+    .btn-copy {{ background:#0F172A; color:#E2E8F0; border:1px solid #334155; font-size:12px; padding:11px; }}
+    .steps {{ background:#070D1E; border:1px solid #1E2E56; border-radius:16px; padding:14px 16px; margin-top:16px; font-size:12px; color:#CBD5E1; line-height:1.6; }}
+    .steps b {{ color:#34D399; }}
+    .url-box {{ background:#070D1E; border:1px solid #1E2E56; border-radius:12px; padding:10px 12px; font-family:monospace; font-size:11px; color:#38BDF8; word-break:break-all; margin:10px 0; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">LockER MDM • Installation Universelle</span>
+    <h1>Ajouter cet appareil à LockER</h1>
+    <p>Compatible Android 8 à 16 (Samsung, Tecno, Infinix, Xiaomi, Oppo, Pixel…) sans réinitialisation.</p>
+
+    <a class="btn btn-primary" href="{safe_apk}">📥 1. Télécharger LockER Agent ({safe_size})</a>
+    <a class="btn btn-secondary" href="{safe_deep_link}">⚡ 2. Connecter l'application au serveur</a>
+
+    <div class="url-box" id="srv">{safe_server}</div>
+    <button class="btn btn-copy" type="button" onclick="copyUrl()">📋 Copier l'URL du serveur</button>
+
+    <div class="steps">
+      <div><b>Étape 1 :</b> Téléchargez et ouvrez le fichier <code>app-release.apk</code> (autorisez « Sources inconnues » si Android le demande).</div>
+      <div><b>Étape 2 :</b> Revenez ici et appuyez sur <b>Connecter l'application au serveur</b> (ou ouvrez <b>LockER Agent</b>).</div>
+      <div><b>Étape 3 :</b> Activez <b>Admin Appareil</b>, <b>Superposition d'écran</b> et la <b>Localisation</b> dans l'app pour finaliser l'enrôlement.</div>
+    </div>
+  </div>
+  <script>
+    function copyUrl() {{
+      var text = document.getElementById('srv').innerText;
+      if (navigator.clipboard) {{
+        navigator.clipboard.writeText(text).then(function() {{ alert('URL copiée : ' + text); }});
+      }}
+    }}
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=page)
 
 
 # =========================================================================

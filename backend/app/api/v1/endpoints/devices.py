@@ -1,10 +1,12 @@
+import hashlib
 import re
 import secrets
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Header, status
+from fastapi import APIRouter, Depends, HTTPException, Header, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, delete
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select, delete, update
 from pydantic import BaseModel
 
 from app.core.database import get_db
@@ -13,10 +15,146 @@ from app.models.device import Device
 from app.models.driver import Driver, PaymentStatusEnum
 from app.models.payment import Payment
 from app.models.audit_log import AuditLog
+from app.models.payment_schedule import PaymentScheduleRule
 from app.schemas.device import DeviceRegisterRequest, DeviceHeartbeatRequest, DeviceOut
 from app.core.config import settings
 
 router = APIRouter(prefix="/devices", tags=["Devices"])
+
+_DUMMY_HARDWARE_IDS = {
+    "unknown",
+    "0123456789abcdef",
+    "1234567890abcdef",
+    "default",
+    "none",
+    "null",
+    "00000000",
+    "000000000000000",
+    "111111111111111",
+    "9774d56d682e549c",
+}
+
+
+def _naive_utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _format_utc_iso(dt: Optional[datetime]) -> Optional[str]:
+    if not dt:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return dt.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _is_valid_hw_candidate(val: Optional[str], allow_sn_prefix: bool = True) -> bool:
+    if not val:
+        return False
+    clean = val.strip()
+    if len(clean) < 4:
+        return False
+    lowered = clean.lower()
+    if lowered in _DUMMY_HARDWARE_IDS:
+        return False
+    if not allow_sn_prefix and lowered.startswith("sn_"):
+        return False
+    return True
+
+
+def _is_private_ip(ip: str) -> bool:
+    return (
+        ip.startswith("127.")
+        or ip.startswith("10.")
+        or ip.startswith("192.168.")
+        or ip in {"::1", "localhost", "0.0.0.0"}
+        or any(ip.startswith(f"172.{n}.") for n in range(16, 32))
+    )
+
+
+def _extract_client_ip(request: Optional[Request], provided_ip: Optional[str]) -> Optional[str]:
+    clean_provided = (provided_ip or "").strip() or None
+    if request is None:
+        return clean_provided
+
+    forwarded = request.headers.get("x-forwarded-for")
+    candidate = None
+    if forwarded:
+        candidate = forwarded.split(",")[0].strip()
+    elif request.client and request.client.host:
+        candidate = request.client.host.strip()
+
+    if candidate and not _is_private_ip(candidate):
+        return candidate
+    if clean_provided and not _is_private_ip(clean_provided):
+        return clean_provided
+    return clean_provided or candidate
+
+
+async def _resolve_unique_serial(
+    db: AsyncSession,
+    candidate_serial: Optional[str],
+    clean_imei: str,
+    exclude_device_id: Optional[int] = None,
+) -> Optional[str]:
+    if not _is_valid_hw_candidate(candidate_serial, allow_sn_prefix=False):
+        candidate_serial = None
+
+    if candidate_serial:
+        clean_sn = candidate_serial.strip()[:100]
+        res = await db.execute(select(Device).where(Device.serial_number == clean_sn))
+        existing = res.scalars().first()
+        if not existing or existing.id == exclude_device_id:
+            return clean_sn
+
+    digest = hashlib.sha256(clean_imei.encode("utf-8")).hexdigest()[:6].upper()
+    fallback_sn = f"SN_{clean_imei[-6:] if len(clean_imei) >= 6 else clean_imei}_{digest}"[:100]
+    res = await db.execute(select(Device).where(Device.serial_number == fallback_sn))
+    existing = res.scalars().first()
+    if not existing or existing.id == exclude_device_id:
+        return fallback_sn
+    return f"SN_{secrets.token_hex(6).upper()}"
+
+
+async def _create_driver_for_device(
+    db: AsyncSession,
+    clean_imei: str,
+    driver_name: Optional[str] = None,
+    driver_phone: Optional[str] = None,
+    vehicle_plate: Optional[str] = None,
+) -> Driver:
+    driver_count_res = await db.execute(select(Driver.id))
+    num = len(driver_count_res.scalars().all()) + 1
+
+    # Garantir un numéro de téléphone unique même en cas de collision sur les derniers chiffres d'ID
+    if driver_phone and driver_phone.strip():
+        base_phone = driver_phone.strip()[:50]
+    else:
+        mid = clean_imei[-8:-4] if len(clean_imei) >= 8 else "9700"
+        tail = clean_imei[-4:] if len(clean_imei) >= 4 else "0000"
+        base_phone = f"+229 01 {mid} {tail}"
+
+    candidate_phone = base_phone
+    for attempt in range(5):
+        existing_phone = await db.execute(select(Driver).where(Driver.phone_number == candidate_phone))
+        if not existing_phone.scalars().first():
+            break
+        suffix = hashlib.sha256(f"{clean_imei}:{attempt}:{secrets.token_hex(2)}".encode()).hexdigest()[:4].upper()
+        candidate_phone = f"{base_phone[:38]}-{suffix}"
+
+    clean_name = (driver_name or "").strip()[:150] or f"Conducteur {num}"
+    clean_plate = (vehicle_plate or "").strip()[:50] or f"RB-{clean_imei[-4:] if len(clean_imei) >= 4 else '0000'}-Benin"
+
+    new_driver = Driver(
+        full_name=clean_name,
+        phone_number=candidate_phone,
+        vehicle_plate=clean_plate,
+        daily_rate_xof=settings.DAILY_PAYMENT_AMOUNT_XOF,
+        current_status=PaymentStatusEnum.UP_TO_DATE,
+        consecutive_overdue_days=0,
+    )
+    db.add(new_driver)
+    await db.flush()
+    return new_driver
 
 
 class DeviceTelemetryUpdate(BaseModel):
@@ -55,14 +193,18 @@ async def resolve_target_device(
     Résolution stricte du terminal matériel.
     JAMAIS de repli vers le premier élément de la base (élimination formelle de la faille SEC-04).
     """
-    candidates = [i.strip() for i in [imei, android_id, serial_number] if i and i.strip()]
+    candidates = [i.strip() for i in [imei, android_id, serial_number] if _is_valid_hw_candidate(i)]
     for cand in candidates:
         # Correspondance exacte IMEI
         res = await db.execute(select(Device).where(Device.imei == cand))
         dev = res.scalars().first()
         if dev:
             return dev
-        # Correspondance exacte numéro de série
+
+    for cand in candidates:
+        if not _is_valid_hw_candidate(cand, allow_sn_prefix=False):
+            continue
+        # Correspondance exacte numéro de série réel (hors identifiants génériques)
         res = await db.execute(select(Device).where(Device.serial_number == cand))
         dev = res.scalars().first()
         if dev:
@@ -71,9 +213,38 @@ async def resolve_target_device(
     return None
 
 
+def _apply_device_updates(
+    device: Device,
+    payload: DeviceRegisterRequest,
+    resolved_ip: Optional[str],
+    now: datetime,
+    default_lease: datetime,
+) -> None:
+    device.model = payload.model or device.model
+    device.app_version = payload.app_version or device.app_version
+    device.last_heartbeat = now
+    if payload.latitude is not None:
+        device.latitude = payload.latitude
+    if payload.longitude is not None:
+        device.longitude = payload.longitude
+    if resolved_ip:
+        device.ip_address = resolved_ip
+    if payload.mac_address:
+        device.mac_address = payload.mac_address
+    if payload.network_operator:
+        device.network_operator = payload.network_operator
+    if payload.wifi_ssid:
+        device.wifi_ssid = payload.wifi_ssid
+    if payload.battery_level is not None:
+        device.battery_level = payload.battery_level
+    if not device.lease_expires_at:
+        device.lease_expires_at = default_lease
+
+
 @router.post("/register", response_model=DeviceOut)
 async def register_device(
     payload: DeviceRegisterRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -85,8 +256,9 @@ async def register_device(
         raise HTTPException(status_code=400, detail="Identifiant matériel ou IMEI invalide.")
 
     device = await resolve_target_device(db, clean_imei, payload.android_id, payload.serial_number)
+    resolved_ip = _extract_client_ip(request, payload.ip_address)
 
-    now = datetime.now(timezone.utc)
+    now = _naive_utcnow()
     default_lease = now + timedelta(hours=settings.OFFLINE_GRACE_PERIOD_HOURS)
 
     if device:
@@ -97,6 +269,17 @@ async def register_device(
 
         if not device.auth_token:
             device.auth_token = secrets.token_hex(32)
+
+        # Si le terminal était orphelin (driver_id supprimé auparavant), lui réattribuer un conducteur actif
+        if device.driver_id is None:
+            reattached_driver = await _create_driver_for_device(
+                db,
+                clean_imei,
+                driver_name=payload.driver_name,
+                driver_phone=payload.driver_phone,
+                vehicle_plate=payload.vehicle_plate,
+            )
+            device.driver_id = reattached_driver.id
 
         # Si l'appareil s'est initialement enregistré avant Device Owner avec un fallback (android_id / DEV_)
         # et qu'il renvoie maintenant son véritable IMEI matériel (14-16 chiffres), mettre à jour proprement.
@@ -111,70 +294,62 @@ async def register_device(
                 device.imei = clean_imei
 
         if payload.serial_number and (not device.serial_number or device.serial_number.startswith("SN_")):
-            device.serial_number = payload.serial_number
+            device.serial_number = await _resolve_unique_serial(
+                db, payload.serial_number, device.imei, exclude_device_id=device.id
+            )
 
-        device.model = payload.model or device.model
-        device.app_version = payload.app_version or device.app_version
-        device.last_heartbeat = now
-        if payload.latitude is not None:
-            device.latitude = payload.latitude
-        if payload.longitude is not None:
-            device.longitude = payload.longitude
-        if payload.ip_address:
-            device.ip_address = payload.ip_address
-        if payload.mac_address:
-            device.mac_address = payload.mac_address
-        if payload.network_operator:
-            device.network_operator = payload.network_operator
-        if payload.wifi_ssid:
-            device.wifi_ssid = payload.wifi_ssid
-        if payload.battery_level is not None:
-            device.battery_level = payload.battery_level
-        if not device.lease_expires_at:
-            device.lease_expires_at = default_lease
-    else:
-        # Nouveau terminal enrôlé : création du conducteur et attribution d'un auth_token
-        driver_count_res = await db.execute(select(Driver))
-        num = len(driver_count_res.scalars().all()) + 1
-        new_driver = Driver(
-            full_name=f"Conducteur {num}",
-            phone_number=f"+229 01 {clean_imei[-8:-4] if len(clean_imei)>=8 else '9700'} {clean_imei[-4:] if len(clean_imei)>=4 else '0000'}",
-            vehicle_plate=f"RB-{clean_imei[-4:] if len(clean_imei)>=4 else '0000'}-Benin",
-            daily_rate_xof=settings.DAILY_PAYMENT_AMOUNT_XOF,
-            current_status=PaymentStatusEnum.UP_TO_DATE,
-            consecutive_overdue_days=0
+        _apply_device_updates(device, payload, resolved_ip, now, default_lease)
+        await db.commit()
+        await db.refresh(device)
+        return device
+
+    # Nouveau terminal enrôlé : création du conducteur et attribution d'un auth_token (tolérant aux accès concurrents)
+    try:
+        new_driver = await _create_driver_for_device(
+            db,
+            clean_imei,
+            driver_name=payload.driver_name,
+            driver_phone=payload.driver_phone,
+            vehicle_plate=payload.vehicle_plate,
         )
-        db.add(new_driver)
-        await db.flush()
-
+        unique_sn = await _resolve_unique_serial(db, payload.serial_number or payload.android_id, clean_imei)
         device = Device(
             driver_id=new_driver.id,
             imei=clean_imei,
-            serial_number=payload.serial_number or payload.android_id or f"SN_{clean_imei[-6:] if len(clean_imei)>=6 else '000000'}",
+            serial_number=unique_sn,
             model=payload.model or "Smartphone Android",
             auth_token=secrets.token_hex(32),
-            app_version=payload.app_version or "1.0.0",
+            app_version=payload.app_version or "2.3.0",
             is_locked=False,
             last_heartbeat=now,
             lease_expires_at=default_lease,
             latitude=payload.latitude,
             longitude=payload.longitude,
-            ip_address=payload.ip_address,
+            ip_address=resolved_ip,
             mac_address=payload.mac_address,
             network_operator=payload.network_operator,
             wifi_ssid=payload.wifi_ssid,
             battery_level=payload.battery_level if payload.battery_level is not None else 100
         )
         db.add(device)
-
-    await db.commit()
-    await db.refresh(device)
-    return device
+        await db.commit()
+        await db.refresh(device)
+        return device
+    except IntegrityError:
+        await db.rollback()
+        existing = await resolve_target_device(db, clean_imei, payload.android_id, payload.serial_number)
+        if not existing:
+            raise HTTPException(status_code=409, detail="Conflit d'enregistrement matériel. Veuillez réessayer.")
+        _apply_device_updates(existing, payload, resolved_ip, now, default_lease)
+        await db.commit()
+        await db.refresh(existing)
+        return existing
 
 
 @router.post("/heartbeat")
 async def device_heartbeat(
     payload: DeviceHeartbeatRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -183,19 +358,19 @@ async def device_heartbeat(
     """
     clean_imei = payload.imei.strip()
     device = await resolve_target_device(db, clean_imei, payload.android_id, payload.serial_number)
-    now = datetime.now(timezone.utc)
-    default_lease = now + timedelta(hours=settings.OFFLINE_GRACE_PERIOD_HOURS)
+    now = _naive_utcnow()
+    resolved_ip = _extract_client_ip(request, payload.ip_address)
 
     if not device:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Terminal non enregistré ou supprimé. Enregistrement via /register requis.",
         )
-    else:
-        # Vérification d'authentification sur appareil existant
-        if device.auth_token and payload.device_token:
-            if not secrets.compare_digest(payload.device_token, device.auth_token) and not secrets.compare_digest(payload.device_token, settings.ADMIN_SECRET_KEY):
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Jeton de heartbeat matériel invalide.")
+
+    # Vérification d'authentification sur appareil existant
+    if device.auth_token and payload.device_token:
+        if not secrets.compare_digest(payload.device_token, device.auth_token) and not secrets.compare_digest(payload.device_token, settings.ADMIN_SECRET_KEY):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Jeton de heartbeat matériel invalide.")
 
     device.last_heartbeat = now
     if payload.latitude is not None:
@@ -204,8 +379,8 @@ async def device_heartbeat(
         device.longitude = payload.longitude
     if payload.battery_level is not None:
         device.battery_level = payload.battery_level
-    if payload.ip_address:
-        device.ip_address = payload.ip_address
+    if resolved_ip:
+        device.ip_address = resolved_ip
     if payload.network_operator:
         device.network_operator = payload.network_operator
     if payload.wifi_ssid:
@@ -217,7 +392,7 @@ async def device_heartbeat(
         "is_locked": device.is_locked,
         "lock_reason": device.lock_reason or "Échéance journalière dépassée (≥ 3 jours)",
         "support_phone": settings.SUPPORT_PHONE_NUMBER,
-        "lease_expires_at": device.lease_expires_at.isoformat() if device.lease_expires_at else None,
+        "lease_expires_at": _format_utc_iso(device.lease_expires_at),
         "latitude": device.latitude,
         "longitude": device.longitude,
         "imei": device.imei,
@@ -246,7 +421,7 @@ async def update_device_telemetry(
 
     device.latitude = payload.latitude
     device.longitude = payload.longitude
-    device.last_heartbeat = datetime.now(timezone.utc)
+    device.last_heartbeat = _naive_utcnow()
     if payload.battery_level is not None:
         device.battery_level = payload.battery_level
     if payload.ip_address:
@@ -276,7 +451,7 @@ async def simulate_device_pairing(
     res = await db.execute(select(Device).where(Device.imei == clean_imei))
     device = res.scalars().first()
 
-    now = datetime.now(timezone.utc)
+    now = _naive_utcnow()
     default_lease = now + timedelta(hours=settings.OFFLINE_GRACE_PERIOD_HOURS)
 
     # Conducteur
@@ -375,6 +550,7 @@ async def purge_all_enrollments(
     Supprime tous les enregistrements préalables (journaux d'audit, paiements, terminaux et conducteurs).
     Protégé par clé d'administration.
     """
+    await db.execute(update(PaymentScheduleRule).values(driver_id=None))
     deleted_audits = (await db.execute(delete(AuditLog))).rowcount or 0
     deleted_payments = (await db.execute(delete(Payment))).rowcount or 0
     deleted_devices = (await db.execute(delete(Device))).rowcount or 0

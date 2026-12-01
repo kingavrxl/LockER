@@ -11,6 +11,14 @@ from app.core.config import settings
 logger = logging.getLogger("LockService")
 
 
+def _naive_utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _format_utc_iso(dt: datetime) -> str:
+    return dt.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 class LockService:
     @staticmethod
     async def lock_driver_device(
@@ -36,7 +44,7 @@ class LockService:
         device = device_res.scalars().first()
 
         driver.current_status = PaymentStatusEnum.LOCKED
-        now = datetime.now(timezone.utc)
+        now = _naive_utcnow()
         push_sent = False
 
         if device:
@@ -89,7 +97,7 @@ class LockService:
 
         driver.current_status = PaymentStatusEnum.UP_TO_DATE
         driver.consecutive_overdue_days = 0
-        now = datetime.now(timezone.utc)
+        now = _naive_utcnow()
         push_sent = False
 
         if device:
@@ -102,7 +110,7 @@ class LockService:
 
             payload = {
                 "reason": reason,
-                "lease_expires_at": new_lease.isoformat()
+                "lease_expires_at": _format_utc_iso(new_lease)
             }
             # Diffusion Cloud-Native directe (100% Hors Firebase)
             push_sent = await CloudPushHub.send_command_to_device(device.imei, "UNLOCK", payload)

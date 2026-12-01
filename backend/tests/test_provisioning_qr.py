@@ -137,6 +137,110 @@ class ProvisioningQRTests(unittest.IsolatedAsyncioTestCase):
                 app.dependency_overrides.pop(get_db, None)
             await eng.dispose()
 
+    async def test_direct_install_endpoints_and_qr(self):
+        """Vérifie les endpoints d'installation directe /install, install-info et install-qr.png."""
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="https://locker-2nuk.onrender.com") as ac:
+            info = await ac.get("/api/v1/provisioning/install-info")
+            self.assertEqual(info.status_code, 200)
+            body = info.json()
+            self.assertEqual(body["mode"], "DIRECT_INSTALL_UNIVERSAL")
+            self.assertIn("/install?server_url=", body["install_url"])
+            self.assertTrue(body["deep_link_url"].startswith("locker://enroll?server="))
+
+            qr = await ac.get("/api/v1/provisioning/install-qr.png")
+            self.assertEqual(qr.status_code, 200)
+            self.assertTrue(qr.headers["content-type"].startswith("image/png"))
+            img = Image.open(io.BytesIO(qr.content))
+            self.assertEqual(img.format, "PNG")
+
+            head_qr = await ac.head("/api/v1/provisioning/install-qr.png")
+            self.assertEqual(head_qr.status_code, 200)
+
+            install_page = await ac.get("/install", params={"server_url": "https://custom.example.com"})
+            self.assertEqual(install_page.status_code, 200)
+            self.assertIn("/download/app-release.apk", install_page.text)
+            self.assertIn("locker://enroll?server=", install_page.text)
+
+    async def test_universal_device_collisions_lock_delete_reenroll_and_audit(self):
+        """Vérifie l'enrôlement multi-appareils sans collision de série/téléphone, suppression, ré-enrôlement et audit."""
+        eng = create_async_engine(
+            "sqlite+aiosqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Sess = async_sessionmaker(bind=eng, class_=AsyncSession, expire_on_commit=False)
+
+        async def override_db():
+            async with Sess() as session:
+                yield session
+
+        prev_override = app.dependency_overrides.get(get_db)
+        app.dependency_overrides[get_db] = override_db
+        try:
+            async with eng.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+
+            headers = {"X-API-Key": settings.ADMIN_SECRET_KEY}
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="https://locker-2nuk.onrender.com") as ac:
+                # Deux appareils différents partageant un serial factice et les mêmes 8 derniers chiffres
+                dev1 = await ac.post("/api/v1/devices/register", json={
+                    "imei": "aa1112345678",
+                    "android_id": "aa1112345678",
+                    "serial_number": "0123456789ABCDEF",
+                    "model": "Tecno Spark",
+                    "network_operator": "MTN Benin",
+                })
+                self.assertEqual(dev1.status_code, 200)
+                d1 = dev1.json()
+
+                dev2 = await ac.post("/api/v1/devices/register", json={
+                    "imei": "bb2212345678",
+                    "android_id": "bb2212345678",
+                    "serial_number": "0123456789ABCDEF",
+                    "model": "Xiaomi Redmi",
+                })
+                self.assertEqual(dev2.status_code, 200)
+                d2 = dev2.json()
+                self.assertNotEqual(d1["id"], d2["id"])
+                self.assertNotEqual(d1["driver_id"], d2["driver_id"])
+
+                # Verrouillage et vérification heartbeat + format UTC Z
+                blk = await ac.post(f"/api/v1/block/{d1['driver_id']}", json={"reason": "Test universel"}, headers=headers)
+                self.assertEqual(blk.status_code, 200)
+                hb = await ac.post("/api/v1/devices/heartbeat", json={
+                    "imei": d1["imei"],
+                    "device_token": d1["auth_token"],
+                    "battery_level": 80,
+                })
+                self.assertEqual(hb.status_code, 200)
+                self.assertTrue(hb.json()["is_locked"])
+                self.assertTrue(hb.json()["lease_expires_at"].endswith("Z"))
+
+                # Audit Lockybee (vérifie l'import timezone + comparaisons naive UTC)
+                audit = await ac.get("/api/v1/lockybee/audit", headers=headers)
+                self.assertEqual(audit.status_code, 200)
+                self.assertEqual(audit.json()["metrics"]["total_devices"], 2)
+
+                # Suppression conducteur 1 puis ré-enrôlement propre du même appareil
+                del_res = await ac.delete(f"/api/v1/drivers/{d1['driver_id']}", headers=headers)
+                self.assertEqual(del_res.status_code, 200)
+
+                re_reg = await ac.post("/api/v1/devices/register", json={
+                    "imei": "aa1112345678",
+                    "android_id": "aa1112345678",
+                    "model": "Tecno Spark",
+                })
+                self.assertEqual(re_reg.status_code, 200)
+                self.assertIsNotNone(re_reg.json()["driver_id"])
+                self.assertNotEqual(re_reg.json()["driver_id"], d1["driver_id"])
+        finally:
+            if prev_override is not None:
+                app.dependency_overrides[get_db] = prev_override
+            else:
+                app.dependency_overrides.pop(get_db, None)
+            await eng.dispose()
+
 
 if __name__ == "__main__":
     unittest.main()
