@@ -206,3 +206,91 @@ class LockService:
             "rights_revoked": True,
             "push_sent": push_sent,
         }
+
+    @staticmethod
+    async def uninstall_device_app(
+        db: AsyncSession,
+        imei: str,
+        performed_by: str = "ADMIN"
+    ) -> dict | None:
+        """
+        Ordonne à un appareil enrôlé de libérer ses droits Device Owner/Admin,
+        retirer le verrouillage et lancer la désinstallation de l'application LockER.
+        """
+        clean_imei = imei.strip()
+        dev_res = await db.execute(select(Device).where(Device.imei == clean_imei))
+        device = dev_res.scalars().first()
+        if not device:
+            return None
+
+        now = _naive_utcnow()
+        device.uninstall_requested = True
+        device.rights_revoked = True
+        device.permissions_granted = False
+        device.is_locked = False
+        device.lock_reason = None
+        device.unlocked_at = now
+
+        if device.driver_id:
+            drv_res = await db.execute(select(Driver).where(Driver.id == device.driver_id))
+            driver = drv_res.scalars().first()
+            if driver and driver.current_status == PaymentStatusEnum.LOCKED:
+                driver.current_status = PaymentStatusEnum.UP_TO_DATE
+                driver.consecutive_overdue_days = 0
+
+        payload = {
+            "reason": "Désinstallation ordonnée par l'administrateur",
+            "uninstall": True,
+        }
+        push_sent = await CloudPushHub.send_command_to_device(device.imei, "UNINSTALL_APP", payload)
+
+        audit = AuditLog(
+            driver_id=device.driver_id,
+            device_imei=device.imei,
+            action="UNINSTALL_DEVICE",
+            performed_by=performed_by,
+            details=f"Ordre de désinstallation à distance | CloudPush envoyé: {push_sent}",
+        )
+        db.add(audit)
+        await db.commit()
+        return {
+            "status": "uninstall_ordered",
+            "imei": device.imei,
+            "driver_id": device.driver_id,
+            "uninstall_requested": True,
+            "push_sent": push_sent,
+        }
+
+    @staticmethod
+    async def send_device_command(
+        db: AsyncSession,
+        imei: str,
+        action: str,
+        payload_data: dict | None = None,
+        performed_by: str = "ADMIN"
+    ) -> dict | None:
+        """
+        Envoie une action de contrôle direct à un appareil (PING_GPS, RING_ALARM, SHOW_MESSAGE, SYNC_NOW).
+        """
+        clean_imei = imei.strip()
+        dev_res = await db.execute(select(Device).where(Device.imei == clean_imei))
+        device = dev_res.scalars().first()
+        if not device:
+            return None
+
+        push_sent = await CloudPushHub.send_command_to_device(device.imei, action, payload_data or {})
+        audit = AuditLog(
+            driver_id=device.driver_id,
+            device_imei=device.imei,
+            action=f"CMD_{action}",
+            performed_by=performed_by,
+            details=f"Commande {action} | CloudPush envoyé: {push_sent}",
+        )
+        db.add(audit)
+        await db.commit()
+        return {
+            "status": "sent" if push_sent else "queued_offline",
+            "imei": device.imei,
+            "action": action,
+            "push_sent": push_sent,
+        }

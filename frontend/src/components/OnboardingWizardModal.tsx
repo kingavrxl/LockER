@@ -17,11 +17,19 @@ import {
   ChevronUp,
   QrCode,
   Usb,
-  ExternalLink
+  ExternalLink,
+  LocateFixed,
+  Search
 } from 'lucide-react';
 import L from 'leaflet';
 import { Device } from '../types';
 import { secureFetch } from '../api';
+import {
+  computeRoadRoute,
+  getCurrentBrowserPosition,
+  PlaceSuggestion,
+  searchPlaceOrigin
+} from '../utils/routing';
 
 interface OnboardingWizardModalProps {
   isOpen: boolean;
@@ -83,7 +91,17 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
   const dailyRate = 5000;
 
   // Route calculation state
+  const [originMode, setOriginMode] = useState<'my_location' | 'search_place'>('my_location');
+  const [originCoords, setOriginCoords] = useState<{ lat: number; lon: number; label: string } | null>(null);
+  const [placeQuery, setPlaceQuery] = useState('');
+  const [placeResults, setPlaceResults] = useState<PlaceSuggestion[]>([]);
+  const [isSearchingPlace, setIsSearchingPlace] = useState(false);
+  const [isCalculatingRoute, setIsCalculatingRoute] = useState(false);
+  const [routeError, setRouteError] = useState<string | null>(null);
   const [routeCalculated, setRouteCalculated] = useState(false);
+  const [routeOriginLabel, setRouteOriginLabel] = useState('Ma position');
+  const [routeOriginLat, setRouteOriginLat] = useState<number | null>(null);
+  const [routeOriginLon, setRouteOriginLon] = useState<number | null>(null);
   const [routeDistance, setRouteDistance] = useState('4.6 km');
   const [routeDuration, setRouteDuration] = useState('11 min');
 
@@ -91,6 +109,7 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
   const routeLayerRef = useRef<L.Polyline | null>(null);
+  const originMarkerRef = useRef<L.Marker | null>(null);
 
   // Reset modal baseline when opened/closed
   useEffect(() => {
@@ -106,6 +125,8 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
       setPairedDevice(null);
       setRecentDevices([]);
       setRouteCalculated(false);
+      setRouteError(null);
+      setPlaceResults([]);
       baselineImeisRef.current = null;
     }
   }, [isOpen]);
@@ -343,51 +364,100 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
     };
   }, [currentStep, isDark, pairedDevice]);
 
+  const handleSearchWizardOrigin = async () => {
+    if (placeQuery.trim().length < 2) return;
+    setIsSearchingPlace(true);
+    setRouteError(null);
+    try {
+      const res = await searchPlaceOrigin(placeQuery);
+      setPlaceResults(res);
+      if (res.length === 0) {
+        setRouteError('Aucun lieu trouvé pour cette recherche.');
+      }
+    } finally {
+      setIsSearchingPlace(false);
+    }
+  };
+
   // Action: "Localiser le téléphone (Calculer l'itinéraire)"
-  const handleCalculateItinerary = () => {
+  const handleCalculateItinerary = async (overrideOrigin?: { lat: number; lon: number; label: string }) => {
     if (!mapInstanceRef.current || !pairedDevice) return;
 
     const map = mapInstanceRef.current;
     const destLat = pairedDevice.latitude || 6.3685;
     const destLon = pairedDevice.longitude || 2.4280;
+    setIsCalculatingRoute(true);
+    setRouteError(null);
 
-    const startLat = 6.3533;
-    const startLon = 2.4011;
+    try {
+      let origin = overrideOrigin || null;
+      if (!origin) {
+        if (originMode === 'my_location') {
+          try {
+            const pos = await getCurrentBrowserPosition();
+            origin = { lat: pos.lat, lon: pos.lon, label: 'Ma position actuelle' };
+            setOriginCoords(origin);
+          } catch (err: any) {
+            setRouteError(err?.message ? `Position actuelle indisponible (${err.message}). Utilisez « Chercher un lieu ».` : 'Position actuelle indisponible.');
+            return;
+          }
+        } else if (originCoords && originCoords.label !== 'Ma position actuelle') {
+          origin = originCoords;
+        } else if (placeQuery.trim().length >= 2) {
+          const res = await searchPlaceOrigin(placeQuery);
+          setPlaceResults(res);
+          if (res.length > 0) {
+            origin = { lat: res[0].lat, lon: res[0].lon, label: res[0].displayName.split(',')[0] };
+            setOriginCoords(origin);
+          } else {
+            setRouteError('Veuillez choisir un lieu de départ valide.');
+            return;
+          }
+        } else {
+          setRouteError('Veuillez rechercher et choisir un lieu de départ.');
+          return;
+        }
+      }
 
-    if (routeLayerRef.current) {
-      map.removeLayer(routeLayerRef.current);
+      if (routeLayerRef.current) {
+        map.removeLayer(routeLayerRef.current);
+      }
+      if (originMarkerRef.current) {
+        map.removeLayer(originMarkerRef.current);
+      }
+
+      const originIcon = L.divIcon({
+        html: '<div style="background-color:#2563EB; color:white; font-size:10px; font-weight:bold; padding:3px 7px; border-radius:6px; border:2px solid white; box-shadow:0 2px 6px rgba(0,0,0,0.3); white-space:nowrap;">🚩 Départ</div>',
+        className: 'hq-marker',
+        iconSize: [70, 22],
+        iconAnchor: [35, 11]
+      });
+      originMarkerRef.current = L.marker([origin.lat, origin.lon], { icon: originIcon })
+        .addTo(map)
+        .bindPopup(`<b>Départ :</b> ${origin.label}`)
+        .openPopup();
+
+      const computed = await computeRoadRoute(origin.lat, origin.lon, destLat, destLon);
+
+      const polyline = L.polyline(computed.points, {
+        color: '#10B981',
+        weight: 5,
+        opacity: 0.92
+      }).addTo(map);
+
+      routeLayerRef.current = polyline;
+      map.fitBounds(polyline.getBounds(), { padding: [45, 45] });
+
+      setRouteCalculated(true);
+      setRouteOriginLabel(origin.label);
+      setRouteOriginLat(origin.lat);
+      setRouteOriginLon(origin.lon);
+      setRouteDistance(computed.distanceKm);
+      setRouteDuration(`${computed.durationText}${computed.usedOsrm ? ' (Route réelle)' : ''}`);
+      setIsStep3Validated(true);
+    } finally {
+      setIsCalculatingRoute(false);
     }
-
-    const hqIcon = L.divIcon({
-      html: '<div style="background-color:#2563EB; color:white; font-size:10px; font-weight:bold; padding:3px 6px; border-radius:6px; border:2px solid white; box-shadow:0 2px 6px rgba(0,0,0,0.3);">HQ QG</div>',
-      className: 'hq-marker',
-      iconSize: [40, 20],
-      iconAnchor: [20, 10]
-    });
-    L.marker([startLat, startLon], { icon: hqIcon }).addTo(map).bindPopup("<b>Siège Central LockER</b> (Départ Itinéraire)");
-
-    const routePoints: [number, number][] = [
-      [startLat, startLon],
-      [6.3560, 2.4080],
-      [6.3610, 2.4170],
-      [6.3650, 2.4230],
-      [destLat, destLon]
-    ];
-
-    const polyline = L.polyline(routePoints, {
-      color: '#10B981',
-      weight: 5,
-      opacity: 0.9,
-      dashArray: '8, 8'
-    }).addTo(map);
-
-    routeLayerRef.current = polyline;
-    map.fitBounds(polyline.getBounds(), { padding: [40, 40] });
-
-    setRouteCalculated(true);
-    setRouteDistance('4.8 km');
-    setRouteDuration('11 min (Fluide)');
-    setIsStep3Validated(true);
   };
 
   const handleFinishEnrollment = () => {
@@ -590,7 +660,7 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
                     </div>
                     <span className="text-[11px] font-mono font-semibold text-emerald-400 mt-2.5 flex items-center gap-1.5">
                       <Radio className="w-3.5 h-3.5 animate-pulse" />
-                      app-release.apk (v2.4.0)
+                      app-release.apk (v2.5.0)
                     </span>
                     {provisioningMeta?.apk_checksum_sha256_b64url && (
                       <span className={`text-[10px] font-mono mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
@@ -1013,31 +1083,122 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
               </div>
 
               {/* Actions & Itinerary Bar */}
-              <div className={`p-4 rounded-2xl border flex flex-col sm:flex-row items-center justify-between gap-4 ${
+              <div className={`p-4 rounded-2xl border space-y-3 ${
                 isDark ? 'bg-[#070D1E] border-[#1E2E56]' : 'bg-slate-50 border-slate-200'
               }`}>
-                <div className="flex items-center gap-3">
-                  <span className="relative flex h-4 w-4">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                    <span className="relative inline-flex rounded-full h-4 w-4 bg-emerald-500"></span>
-                  </span>
-                  <div>
-                    <div className="text-xs font-bold text-emerald-400">
-                      POINT VERT EN DIRECT (GPS FIXÉ)
-                    </div>
-                    <div className="text-[11px] text-slate-400">
-                      Latitude : {displayLat}° N • Longitude : {displayLon}° E
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
+                  <div className="flex items-center gap-3">
+                    <span className="relative flex h-4 w-4">
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                      <span className="relative inline-flex rounded-full h-4 w-4 bg-emerald-500"></span>
+                    </span>
+                    <div>
+                      <div className="text-xs font-bold text-emerald-400">
+                        POINT VERT EN DIRECT (GPS FIXÉ)
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Latitude : {displayLat}° N • Longitude : {displayLon}° E
+                      </div>
                     </div>
                   </div>
+
+                  <button
+                    onClick={() => handleCalculateItinerary()}
+                    disabled={isCalculatingRoute}
+                    className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white text-xs font-extrabold shadow-lg shadow-emerald-500/30 transition flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    <NavIcon className="w-4 h-4" />
+                    <span>{isCalculatingRoute ? 'Calcul...' : 'LOCALISER LE TÉLÉPHONE (ITINÉRAIRE)'}</span>
+                  </button>
                 </div>
 
-                <button
-                  onClick={handleCalculateItinerary}
-                  className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white text-xs font-extrabold shadow-lg shadow-emerald-500/30 transition flex items-center justify-center gap-2"
-                >
-                  <NavIcon className="w-4 h-4" />
-                  <span>LOCALISER LE TÉLÉPHONE (DONNER L'ITINÉRAIRE)</span>
-                </button>
+                {/* Choix du point de départ */}
+                <div className="pt-2 border-t border-slate-700/40 space-y-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="text-slate-400 font-semibold">Départ :</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOriginMode('my_location');
+                        setRouteError(null);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg border font-bold flex items-center gap-1 ${
+                        originMode === 'my_location'
+                          ? 'bg-emerald-600 border-emerald-500 text-white'
+                          : isDark ? 'bg-[#0B132B] border-slate-700 text-slate-300' : 'bg-white border-slate-300 text-slate-700'
+                      }`}
+                    >
+                      <LocateFixed className="w-3 h-3" />
+                      <span>Ma position actuelle</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOriginMode('search_place');
+                        setRouteError(null);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg border font-bold flex items-center gap-1 ${
+                        originMode === 'search_place'
+                          ? 'bg-cyan-600 border-cyan-500 text-white'
+                          : isDark ? 'bg-[#0B132B] border-slate-700 text-slate-300' : 'bg-white border-slate-300 text-slate-700'
+                      }`}
+                    >
+                      <Search className="w-3 h-3" />
+                      <span>Chercher un lieu</span>
+                    </button>
+                  </div>
+
+                  {originMode === 'search_place' && (
+                    <div className="space-y-1.5">
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          value={placeQuery}
+                          onChange={(e) => setPlaceQuery(e.target.value)}
+                          placeholder="Ex : Étoile Rouge Cotonou, Calavi..."
+                          className={`flex-1 px-2.5 py-1.5 rounded-lg border text-xs ${
+                            isDark ? 'bg-[#0B132B] border-slate-700 text-white' : 'bg-white border-slate-300 text-slate-800'
+                          }`}
+                        />
+                        <button
+                          type="button"
+                          onClick={handleSearchWizardOrigin}
+                          disabled={isSearchingPlace}
+                          className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold"
+                        >
+                          {isSearchingPlace ? '...' : 'Chercher'}
+                        </button>
+                      </div>
+                      {placeResults.length > 0 && (
+                        <div className={`rounded-lg border divide-y text-xs max-h-32 overflow-y-auto ${
+                          isDark ? 'bg-[#0B132B] border-slate-700 divide-slate-800' : 'bg-white border-slate-200 divide-slate-200'
+                        }`}>
+                          {placeResults.map((p, i) => (
+                            <button
+                              key={`${p.lat}-${p.lon}-${i}`}
+                              type="button"
+                              onClick={() => {
+                                const label = p.displayName.split(',').slice(0, 2).join(', ');
+                                const chosen = { lat: p.lat, lon: p.lon, label };
+                                setOriginCoords(chosen);
+                                setPlaceQuery(label);
+                                setPlaceResults([]);
+                                handleCalculateItinerary(chosen);
+                              }}
+                              className="w-full text-left px-2.5 py-1.5 hover:bg-slate-800/60 truncate"
+                            >
+                              {p.displayName}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {routeError && (
+                    <div className="text-xs text-amber-400 font-semibold">{routeError}</div>
+                  )}
+                </div>
               </div>
 
               {routeCalculated && (
@@ -1045,13 +1206,23 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
                   <div className="flex items-center gap-2">
                     <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
                     <div>
-                      <b className="text-emerald-300">Itinéraire calculé avec succès :</b> du QG LockER au véhicule
+                      <b className="text-emerald-300">Itinéraire calculé :</b> {routeOriginLabel} → Véhicule
                     </div>
                   </div>
-                  <div className="flex items-center gap-4 font-mono font-bold">
+                  <div className="flex flex-wrap items-center gap-3 font-mono font-bold">
                     <span>Distance : <b className="text-white">{routeDistance}</b></span>
                     <span>Temps estimé : <b className="text-white">{routeDuration}</b></span>
-                    <span className="text-emerald-400">Voie Boulevard Marina</span>
+                    {routeOriginLat != null && routeOriginLon != null && (
+                      <a
+                        href={`https://www.google.com/maps/dir/?api=1&origin=${routeOriginLat},${routeOriginLon}&destination=${pairedDevice?.latitude ?? 6.3685},${pairedDevice?.longitude ?? 2.4280}&travelmode=driving`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-sans flex items-center gap-1"
+                      >
+                        <span>Google Maps</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
                   </div>
                 </div>
               )}

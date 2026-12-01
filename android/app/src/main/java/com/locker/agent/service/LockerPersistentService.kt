@@ -228,6 +228,25 @@ class LockerPersistentService : Service() {
                                         policyManager.revokeAllRightsAndUnenroll()
                                         stopSelf()
                                     }
+                                    "UNINSTALL_APP" -> {
+                                        Log.w(TAG, "Ordre UNINSTALL_APP reçu de l'administrateur !")
+                                        policyManager.uninstallLockERApp()
+                                        stopSelf()
+                                    }
+                                    "PING_GPS", "SYNC_NOW" -> {
+                                        Log.i(TAG, "Ordre $action reçu : actualisation GPS & télémétrie !")
+                                        requestSingleLocationIfNeeded(force = true)
+                                        LockerApp.syncWithCloudNow(applicationContext)
+                                    }
+                                    "RING_ALARM" -> {
+                                        val msg = json.optString("message", "Localisation sonore déclenchée par l'administrateur.")
+                                        policyManager.triggerRingAlarm(msg)
+                                    }
+                                    "SHOW_MESSAGE" -> {
+                                        val title = json.optString("title", "Message LockER Admin")
+                                        val msg = json.optString("message", "Veuillez contacter votre gestionnaire de flotte.")
+                                        policyManager.showAdminMessage(title, msg)
+                                    }
                                 }
                             } catch (e: Exception) {
                                 Log.e(TAG, "Erreur parsing message WebSocket: ${e.message}")
@@ -315,6 +334,13 @@ class LockerPersistentService : Service() {
                                     val responseBody = response.body?.string()
                                     if (!responseBody.isNullOrBlank()) {
                                         val respJson = JSONObject(responseBody)
+                                        val uninstallReq = respJson.optBoolean("uninstall_requested", false)
+                                        if (uninstallReq) {
+                                            Log.w(TAG, "Désinstallation ordonnée confirmée par le serveur !")
+                                            policyManager.uninstallLockERApp()
+                                            stopSelf()
+                                            return@use
+                                        }
                                         val rightsRevoked = respJson.optBoolean("rights_revoked", false)
                                         if (rightsRevoked) {
                                             Log.w(TAG, "Révocation des droits confirmée par le serveur !")
@@ -399,9 +425,9 @@ class LockerPersistentService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun requestSingleLocationIfNeeded() {
+    private fun requestSingleLocationIfNeeded(force: Boolean = false) {
         val nowMs = System.currentTimeMillis()
-        if (nowMs - lastLocationFixAttemptMs < 30_000L) return
+        if (!force && nowMs - lastLocationFixAttemptMs < 30_000L) return
         lastLocationFixAttemptMs = nowMs
 
         try {

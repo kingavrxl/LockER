@@ -58,7 +58,7 @@ class LockerApp : Application() {
 
     companion object {
         private const val TAG = "LockerApp"
-        const val APP_VERSION = "2.4.0"
+        const val APP_VERSION = "2.5.0"
         private val syncLock = Any()
 
         private val httpClient = OkHttpClient.Builder()
@@ -379,6 +379,7 @@ class LockerApp : Application() {
                             val returnedToken = respObj.optString("auth_token", existingToken)
                             val isLocked = respObj.optBoolean("is_locked", false)
                             val rightsRevoked = respObj.optBoolean("rights_revoked", false)
+                            val uninstallReq = respObj.optBoolean("uninstall_requested", false)
                             val lockReason = respObj.optString("lock_reason", "Échéance journalière dépassée")
 
                             prefs.edit()
@@ -387,7 +388,9 @@ class LockerApp : Application() {
                                 .putBoolean("server_removed", false)
                                 .apply()
 
-                            if (rightsRevoked) {
+                            if (uninstallReq) {
+                                LockerPolicyManager(appCtx).uninstallLockERApp()
+                            } else if (rightsRevoked) {
                                 LockerPolicyManager(appCtx).revokeAllRightsAndUnenroll()
                             } else if (isLocked) {
                                 LockerPolicyManager(appCtx).lockDevice(

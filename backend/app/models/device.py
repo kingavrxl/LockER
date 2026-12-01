@@ -22,6 +22,7 @@ class Device(Base):
     device_mode = Column(String(40), default="STANDARD")
     permissions_granted = Column(Boolean, default=False)
     rights_revoked = Column(Boolean, default=False)
+    uninstall_requested = Column(Boolean, default=False)
 
     # État du verrouillage Kiosk
     is_locked = Column(Boolean, default=False)

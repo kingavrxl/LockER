@@ -42,6 +42,7 @@ async def lifespan(app: FastAPI):
                     ("device_mode", "VARCHAR(40) DEFAULT 'STANDARD'"),
                     ("permissions_granted", "BOOLEAN DEFAULT FALSE"),
                     ("rights_revoked", "BOOLEAN DEFAULT FALSE"),
+                    ("uninstall_requested", "BOOLEAN DEFAULT FALSE"),
                 ]
                 for col_name, col_def in migrations:
                     try:

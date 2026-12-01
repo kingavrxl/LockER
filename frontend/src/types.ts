@@ -34,6 +34,7 @@ export interface Device {
   device_mode?: string;
   permissions_granted?: boolean;
   rights_revoked?: boolean;
+  uninstall_requested?: boolean;
   created_at?: string;
 }
 

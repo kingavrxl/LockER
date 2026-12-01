@@ -8,8 +8,11 @@ import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.UserManager
 import android.telecom.TelecomManager
 import android.util.Log
@@ -404,5 +407,85 @@ class LockerPolicyManager(private val context: Context) {
         }
         context.sendBroadcast(revokedBroadcast)
         Log.i(TAG, "Révocation complète des droits LockER terminée.")
+    }
+
+    /**
+     * Révoque les droits MDM/Admin puis déclenche la désinstallation système de LockER.
+     */
+    fun uninstallLockERApp() {
+        revokeAllRightsAndUnenroll()
+        val delIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel("locker_alert_channel", "Alertes LockER", NotificationManager.IMPORTANCE_HIGH)
+                nm.createNotificationChannel(ch)
+            }
+            val pi = PendingIntent.getActivity(
+                context,
+                1009,
+                delIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = NotificationCompat.Builder(context, "locker_alert_channel")
+                .setSmallIcon(android.R.drawable.ic_menu_delete)
+                .setContentTitle("Désinstallation LockER ordonnée")
+                .setContentText("Appuyez ici pour confirmer la suppression de LockER Agent.")
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setFullScreenIntent(pi, true)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(9902, notif)
+        } catch (e: Exception) {
+            Log.d(TAG, "uninstall notif: ${e.message}")
+        }
+        try {
+            context.startActivity(delIntent)
+        } catch (e: Exception) {
+            Log.w(TAG, "startActivity ACTION_DELETE: ${e.message}")
+        }
+    }
+
+    fun triggerRingAlarm(reason: String) {
+        showAdminMessage("🔔 ALERTE SONORE LOCKER", reason.ifBlank { "Signal d'alerte déclenché par l'administrateur." })
+        try {
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val ringtone = RingtoneManager.getRingtone(context, uri)
+            ringtone?.play()
+            Handler(Looper.getMainLooper()).postDelayed({
+                try {
+                    if (ringtone?.isPlaying == true) ringtone.stop()
+                } catch (_: Exception) {
+                }
+            }, 10_000L)
+        } catch (e: Exception) {
+            Log.w(TAG, "triggerRingAlarm: ${e.message}")
+        }
+    }
+
+    fun showAdminMessage(title: String, message: String) {
+        try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel("locker_alert_channel", "Alertes LockER", NotificationManager.IMPORTANCE_HIGH)
+                nm.createNotificationChannel(ch)
+            }
+            val notif = NotificationCompat.Builder(context, "locker_alert_channel")
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle(title.ifBlank { "Message Administrateur LockER" })
+                .setContentText(message)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .build()
+            nm.notify((System.currentTimeMillis() % 10000).toInt() + 9000, notif)
+        } catch (e: Exception) {
+            Log.w(TAG, "showAdminMessage: ${e.message}")
+        }
     }
 }

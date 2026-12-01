@@ -12,6 +12,10 @@ import {
   Trash2,
   MapPin,
   CreditCard,
+  LocateFixed,
+  Bell,
+  MessageSquare,
+  PackageX,
   Wifi,
   Battery,
   Radio,
@@ -20,12 +24,16 @@ import {
 } from 'lucide-react';
 import { Driver, Device } from '../types';
 
+export type RemoteDeviceAction = 'PING_GPS' | 'RING_ALARM' | 'SHOW_MESSAGE' | 'SYNC_NOW';
+
 interface FleetTableProps {
   drivers: Driver[];
   devices: Record<number, Device>;
   theme: 'dark' | 'light';
   onToggleLock: (driver: Driver) => void;
   onRevokeDeviceRights: (driver: Driver, device: Device) => void;
+  onUninstallDevice: (driver: Driver, device: Device) => void;
+  onSendDeviceCommand: (driver: Driver, device: Device, action: RemoteDeviceAction) => void;
   onOpenEditModal: (driver: Driver) => void;
   onDeleteDriver: (driverId: number, name: string) => void;
   onOpenPaymentModal: (driver: Driver) => void;
@@ -41,6 +49,8 @@ export const FleetTable: React.FC<FleetTableProps> = ({
   theme,
   onToggleLock,
   onRevokeDeviceRights,
+  onUninstallDevice,
+  onSendDeviceCommand,
   onOpenEditModal,
   onDeleteDriver,
   onOpenPaymentModal,
@@ -213,7 +223,11 @@ export const FleetTable: React.FC<FleetTableProps> = ({
                           </div>
                           {dev && (
                             <div className="pt-0.5">
-                              {dev.rights_revoked ? (
+                              {dev.uninstall_requested ? (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 font-bold">
+                                  Désinstallation ordonnée
+                                </span>
+                              ) : dev.rights_revoked ? (
                                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700/60 text-slate-300 border border-slate-600">
                                   Droits révoqués
                                 </span>
@@ -353,21 +367,81 @@ export const FleetTable: React.FC<FleetTableProps> = ({
                             )}
                           </button>
 
-                          {/* Bouton dédié par appareil : Révoquer les droits (Admin exclusif) */}
+                          {/* Nouvelles actions par appareil une fois ajouté : GPS, Sonnerie, Message, Sync, Révoquer droits, Désinstaller */}
                           {dev && (
-                            <button
-                              onClick={() => onRevokeDeviceRights(driver, dev)}
-                              disabled={Boolean(dev.rights_revoked) || loadingActionId === driver.id}
-                              title={dev.rights_revoked ? 'Droits déjà révoqués' : 'Révoquer exclusivement les droits LockER sur cet appareil'}
-                              className={`px-2.5 py-1.5 rounded-xl font-bold transition flex items-center gap-1 border ${
-                                dev.rights_revoked
-                                  ? 'bg-slate-800/40 border-slate-800 text-slate-500 cursor-not-allowed'
-                                  : 'bg-amber-500/15 hover:bg-amber-500/30 text-amber-300 border-amber-500/40'
-                              }`}
-                            >
-                              <ShieldOff className="w-3 h-3" />
-                              <span>{dev.rights_revoked ? 'Révoqués' : 'Révoquer droits'}</span>
-                            </button>
+                            <>
+                              <button
+                                onClick={() => onSendDeviceCommand(driver, dev, 'PING_GPS')}
+                                disabled={loadingActionId === driver.id}
+                                title="Demander une position GPS immédiate au téléphone"
+                                className="px-2 py-1.5 rounded-xl font-bold transition flex items-center gap-1 border bg-sky-500/15 hover:bg-sky-500/30 text-sky-300 border-sky-500/40 disabled:opacity-50"
+                              >
+                                <LocateFixed className="w-3 h-3" />
+                                <span>GPS</span>
+                              </button>
+
+                              <button
+                                onClick={() => onSendDeviceCommand(driver, dev, 'RING_ALARM')}
+                                disabled={loadingActionId === driver.id}
+                                title="Faire sonner le téléphone à distance pour le localiser"
+                                className="px-2 py-1.5 rounded-xl font-bold transition flex items-center gap-1 border bg-indigo-500/15 hover:bg-indigo-500/30 text-indigo-300 border-indigo-500/40 disabled:opacity-50"
+                              >
+                                <Bell className="w-3 h-3" />
+                                <span>Sonner</span>
+                              </button>
+
+                              <button
+                                onClick={() => onSendDeviceCommand(driver, dev, 'SHOW_MESSAGE')}
+                                disabled={loadingActionId === driver.id}
+                                title="Envoyer un message administrateur sur l'appareil"
+                                className="px-2 py-1.5 rounded-xl font-bold transition flex items-center gap-1 border bg-violet-500/15 hover:bg-violet-500/30 text-violet-300 border-violet-500/40 disabled:opacity-50"
+                              >
+                                <MessageSquare className="w-3 h-3" />
+                                <span>Message</span>
+                              </button>
+
+                              <button
+                                onClick={() => onSendDeviceCommand(driver, dev, 'SYNC_NOW')}
+                                disabled={loadingActionId === driver.id}
+                                title="Forcer la synchronisation immédiate de l'appareil"
+                                className="px-2 py-1.5 rounded-xl font-bold transition flex items-center gap-1 border bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/40 disabled:opacity-50"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                <span>Sync</span>
+                              </button>
+
+                              <button
+                                onClick={() => onRevokeDeviceRights(driver, dev)}
+                                disabled={Boolean(dev.rights_revoked) || loadingActionId === driver.id}
+                                title={dev.rights_revoked ? 'Droits déjà révoqués' : 'Révoquer exclusivement les droits LockER sur cet appareil'}
+                                className={`px-2.5 py-1.5 rounded-xl font-bold transition flex items-center gap-1 border ${
+                                  dev.rights_revoked
+                                    ? 'bg-slate-800/40 border-slate-800 text-slate-500 cursor-not-allowed'
+                                    : 'bg-amber-500/15 hover:bg-amber-500/30 text-amber-300 border-amber-500/40'
+                                }`}
+                              >
+                                <ShieldOff className="w-3 h-3" />
+                                <span>{dev.rights_revoked ? 'Révoqués' : 'Révoquer droits'}</span>
+                              </button>
+
+                              <button
+                                onClick={() => onUninstallDevice(driver, dev)}
+                                disabled={Boolean(dev.uninstall_requested) || loadingActionId === driver.id}
+                                title={
+                                  dev.uninstall_requested
+                                    ? 'Ordre de désinstallation déjà envoyé'
+                                    : "Désinstaller à distance l'application LockER sur cet appareil"
+                                }
+                                className={`px-2.5 py-1.5 rounded-xl font-bold transition flex items-center gap-1 border ${
+                                  dev.uninstall_requested
+                                    ? 'bg-slate-800/40 border-slate-800 text-slate-500 cursor-not-allowed'
+                                    : 'bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 border-rose-500/40'
+                                }`}
+                              >
+                                <PackageX className="w-3 h-3" />
+                                <span>{dev.uninstall_requested ? 'Désinstallation...' : 'Désinstaller'}</span>
+                              </button>
+                            </>
                           )}
 
                           {/* Configurer */}

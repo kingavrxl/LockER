@@ -237,6 +237,54 @@ class ProvisioningQRTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(hb_after_rev.json()["rights_revoked"])
                 self.assertFalse(hb_after_rev.json()["is_locked"])
 
+                # 4b. Nouvelles actions distantes par appareil (commande & desinstallation admin)
+                unauth_cmd = await ac.post(
+                    f"/api/v1/devices/{d1['imei']}/command",
+                    json={"action": "PING_GPS"},
+                )
+                self.assertEqual(unauth_cmd.status_code, 401)
+
+                bad_cmd = await ac.post(
+                    f"/api/v1/devices/{d1['imei']}/command",
+                    json={"action": "INVALID_ACTION"},
+                    headers=headers,
+                )
+                self.assertEqual(bad_cmd.status_code, 400)
+
+                for action_payload in (
+                    {"action": "PING_GPS"},
+                    {"action": "RING_ALARM", "message": "Test alarme"},
+                    {"action": "SHOW_MESSAGE", "title": "Info Admin", "message": "Merci de contacter le bureau"},
+                ):
+                    cmd_res = await ac.post(
+                        f"/api/v1/devices/{d1['imei']}/command",
+                        json=action_payload,
+                        headers=headers,
+                    )
+                    self.assertEqual(cmd_res.status_code, 200)
+                    cmd_json = cmd_res.json()
+                    self.assertEqual(cmd_json["imei"], d1["imei"])
+                    self.assertEqual(cmd_json["action"], action_payload["action"])
+                    self.assertIn("push_sent", cmd_json)
+
+                unauth_uninst = await ac.post(f"/api/v1/devices/{d1['imei']}/uninstall")
+                self.assertEqual(unauth_uninst.status_code, 401)
+
+                uninst_res = await ac.post(
+                    f"/api/v1/devices/{d1['imei']}/uninstall",
+                    headers=headers,
+                )
+                self.assertEqual(uninst_res.status_code, 200)
+
+                hb_after_uninst = await ac.post("/api/v1/devices/heartbeat", json={
+                    "imei": d1["imei"],
+                    "device_token": d1["auth_token"],
+                })
+                self.assertEqual(hb_after_uninst.status_code, 200)
+                self.assertTrue(hb_after_uninst.json()["uninstall_requested"])
+                self.assertTrue(hb_after_uninst.json()["rights_revoked"])
+                self.assertFalse(hb_after_uninst.json()["is_locked"])
+
                 # Suppression conducteur 1 puis ré-enrôlement propre du même appareil
                 del_res = await ac.delete(f"/api/v1/drivers/{d1['driver_id']}", headers=headers)
                 self.assertEqual(del_res.status_code, 200)

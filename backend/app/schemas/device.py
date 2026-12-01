@@ -59,6 +59,7 @@ class DeviceOut(BaseModel):
     device_mode: Optional[str] = "STANDARD"
     permissions_granted: Optional[bool] = False
     rights_revoked: Optional[bool] = False
+    uninstall_requested: Optional[bool] = False
     last_heartbeat: Optional[datetime] = None
     lease_expires_at: Optional[datetime] = None
     created_at: Optional[datetime] = None

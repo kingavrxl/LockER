@@ -158,6 +158,12 @@ async def _create_driver_for_device(
     return new_driver
 
 
+class DeviceCommandRequest(BaseModel):
+    action: str  # PING_GPS | RING_ALARM | SHOW_MESSAGE | SYNC_NOW
+    message: Optional[str] = None
+    title: Optional[str] = None
+
+
 class DeviceTelemetryUpdate(BaseModel):
     latitude: float
     longitude: float
@@ -229,6 +235,7 @@ def _apply_device_updates(
         device.permissions_granted = payload.permissions_granted
         if payload.permissions_granted:
             device.rights_revoked = False
+            device.uninstall_requested = False
     device.last_heartbeat = now
     if payload.latitude is not None:
         device.latitude = payload.latitude
@@ -405,6 +412,7 @@ async def device_heartbeat(
         "status": "ok",
         "is_locked": device.is_locked,
         "rights_revoked": bool(device.rights_revoked),
+        "uninstall_requested": bool(device.uninstall_requested),
         "lock_reason": device.lock_reason or "Échéance journalière dépassée (≥ 3 jours)",
         "support_phone": settings.SUPPORT_PHONE_NUMBER,
         "lease_expires_at": _format_utc_iso(device.lease_expires_at),
@@ -594,6 +602,56 @@ async def revoke_device_rights(
     Protégé par clé d'administration X-API-Key.
     """
     result = await LockService.revoke_device_rights(db=db, imei=imei, performed_by="ADMIN")
+    if not result:
+        raise HTTPException(status_code=404, detail="Appareil introuvable.")
+    return result
+
+
+@router.post("/{imei}/uninstall")
+async def uninstall_device_app(
+    imei: str,
+    db: AsyncSession = Depends(get_db),
+    admin_token: str = Depends(verify_admin_api_key)
+):
+    """
+    Ordonne la révocation des privilèges et la désinstallation à distance de LockER
+    sur le terminal identifié. Protégé par clé d'administration X-API-Key.
+    """
+    result = await LockService.uninstall_device_app(db=db, imei=imei, performed_by="ADMIN")
+    if not result:
+        raise HTTPException(status_code=404, detail="Appareil introuvable.")
+    return result
+
+
+@router.post("/{imei}/command")
+async def send_device_command(
+    imei: str,
+    payload: DeviceCommandRequest,
+    db: AsyncSession = Depends(get_db),
+    admin_token: str = Depends(verify_admin_api_key)
+):
+    """
+    Envoie une commande temps réel à un appareil enregistré :
+    PING_GPS (localisation forcée), RING_ALARM (sonnerie), SHOW_MESSAGE (alerte écran), SYNC_NOW.
+    """
+    allowed = {"PING_GPS", "RING_ALARM", "SHOW_MESSAGE", "SYNC_NOW"}
+    action = (payload.action or "").strip().upper()
+    if action not in allowed:
+        raise HTTPException(status_code=400, detail=f"Action non supportée ({', '.join(sorted(allowed))}).")
+
+    extra = {}
+    if payload.message:
+        extra["message"] = payload.message.strip()
+    if payload.title:
+        extra["title"] = payload.title.strip()
+
+    result = await LockService.send_device_command(
+        db=db,
+        imei=imei,
+        action=action,
+        payload_data=extra,
+        performed_by="ADMIN",
+    )
     if not result:
         raise HTTPException(status_code=404, detail="Appareil introuvable.")
     return result

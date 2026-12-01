@@ -12,15 +12,24 @@ import {
   Wind,
   X,
   ExternalLink,
-  Building2
+  Building2,
+  LocateFixed,
+  Search
 } from 'lucide-react';
 import L from 'leaflet';
 import { Device, Driver } from '../types';
+import {
+  computeRoadRoute,
+  getCurrentBrowserPosition,
+  PlaceSuggestion,
+  searchPlaceOrigin
+} from '../utils/routing';
 
 interface LiveMapSectionProps {
   devices: Record<number, Device>;
   drivers: Driver[];
   theme: 'dark' | 'light';
+  initialDriverId?: number | null;
   onSelectDriverForAction?: (driver: Driver) => void;
 }
 
@@ -46,7 +55,8 @@ interface WildfireEvent {
 export const LiveMapSection: React.FC<LiveMapSectionProps> = ({
   devices,
   drivers,
-  theme
+  theme,
+  initialDriverId = null
 }) => {
   const isDark = theme === 'dark';
   const mapContainerRef = useRef<HTMLDivElement>(null);
@@ -55,9 +65,10 @@ export const LiveMapSection: React.FC<LiveMapSectionProps> = ({
   const markersGroupRef = useRef<L.LayerGroup | null>(null);
   const envGroupRef = useRef<L.LayerGroup | null>(null);
   const routeLayerRef = useRef<L.Polyline | null>(null);
+  const originMarkerRef = useRef<L.Marker | null>(null);
   const hasAutoCenteredRef = useRef<boolean>(false);
 
-  const [selectedDriverId, setSelectedDriverId] = useState<number | null>(null);
+  const [selectedDriverId, setSelectedDriverId] = useState<number | null>(initialDriverId);
   // Google Maps Standard par défaut (lisible avec ambiance locale), jamais satellite par défaut
   const [baseStyle, setBaseStyle] = useState<'google' | 'relief' | 'satellite'>('google');
   const [layers, setLayers] = useState({
@@ -70,6 +81,15 @@ export const LiveMapSection: React.FC<LiveMapSectionProps> = ({
     airQuality: false
   });
 
+  // Choix flexible du point de départ de l'itinéraire (Ma position OU lieu recherché)
+  const [originMode, setOriginMode] = useState<'my_location' | 'search_place'>('my_location');
+  const [originCoords, setOriginCoords] = useState<{ lat: number; lon: number; label: string } | null>(null);
+  const [placeQuery, setPlaceQuery] = useState('');
+  const [placeResults, setPlaceResults] = useState<PlaceSuggestion[]>([]);
+  const [isSearchingPlace, setIsSearchingPlace] = useState(false);
+  const [isRouting, setIsRouting] = useState(false);
+  const [routeError, setRouteError] = useState<string | null>(null);
+
   const [streetViewPoint, setStreetViewPoint] = useState<{ lat: number; lon: number; label: string } | null>(null);
   const [airQuality, setAirQuality] = useState<AirQualityData | null>(null);
   const [wildfires, setWildfires] = useState<WildfireEvent[]>([]);
@@ -77,10 +97,21 @@ export const LiveMapSection: React.FC<LiveMapSectionProps> = ({
 
   const [activeRouteInfo, setActiveRouteInfo] = useState<{
     driverName: string;
+    originLabel: string;
+    originLat: number;
+    originLon: number;
+    destLat: number;
+    destLon: number;
     distance: string;
     duration: string;
     destination: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (initialDriverId != null) {
+      setSelectedDriverId(initialDriverId);
+    }
+  }, [initialDriverId]);
 
   const buildGoogleTileUrl = useCallback(() => {
     if (baseStyle === 'satellite') {
@@ -366,46 +397,128 @@ export const LiveMapSection: React.FC<LiveMapSectionProps> = ({
     }
   }, [drivers, devices, layers.streetView]);
 
-  const handleTraceRouteForDriver = (driver: Driver) => {
+  const resolveOriginPoint = useCallback(async (): Promise<{ lat: number; lon: number; label: string } | null> => {
+    setRouteError(null);
+    if (originMode === 'my_location') {
+      try {
+        const pos = await getCurrentBrowserPosition();
+        const resolved = { lat: pos.lat, lon: pos.lon, label: 'Ma position actuelle' };
+        setOriginCoords(resolved);
+        return resolved;
+      } catch (err: any) {
+        if (originCoords && originCoords.label === 'Ma position actuelle') {
+          return originCoords;
+        }
+        setRouteError(
+          err?.message
+            ? `Position actuelle indisponible (${err.message}). Autorisez la localisation ou recherchez un lieu de départ.`
+            : 'Position actuelle indisponible. Utilisez « Rechercher un lieu ».'
+        );
+        return null;
+      }
+    }
+
+    if (originCoords && originCoords.label !== 'Ma position actuelle') {
+      return originCoords;
+    }
+
+    if (placeQuery.trim().length >= 2) {
+      setIsSearchingPlace(true);
+      try {
+        const results = await searchPlaceOrigin(placeQuery);
+        setPlaceResults(results);
+        if (results.length > 0) {
+          const first = results[0];
+          const chosen = { lat: first.lat, lon: first.lon, label: first.displayName.split(',')[0] };
+          setOriginCoords(chosen);
+          return chosen;
+        }
+      } finally {
+        setIsSearchingPlace(false);
+      }
+    }
+
+    setRouteError('Veuillez rechercher et sélectionner un lieu de départ.');
+    return null;
+  }, [originMode, originCoords, placeQuery]);
+
+  const handleSearchPlace = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (placeQuery.trim().length < 2) return;
+    setRouteError(null);
+    setIsSearchingPlace(true);
+    try {
+      const results = await searchPlaceOrigin(placeQuery);
+      setPlaceResults(results);
+      if (results.length === 0) {
+        setRouteError('Aucun lieu trouvé pour cette recherche.');
+      }
+    } finally {
+      setIsSearchingPlace(false);
+    }
+  };
+
+  const handleTraceRouteForDriver = async (
+    driver: Driver,
+    overrideOrigin?: { lat: number; lon: number; label: string }
+  ) => {
     if (!mapInstanceRef.current) return;
     const dev = devices[driver.id];
     setSelectedDriverId(driver.id);
+    setIsRouting(true);
+    setRouteError(null);
 
-    const destLat = dev?.latitude ?? 6.3685;
-    const destLon = dev?.longitude ?? 2.4280;
-    const startLat = 6.3533;
-    const startLon = 2.4011;
+    try {
+      const origin = overrideOrigin || (await resolveOriginPoint());
+      if (!origin) return;
 
-    if (routeLayerRef.current) {
-      mapInstanceRef.current.removeLayer(routeLayerRef.current);
+      const destLat = dev?.latitude ?? 6.3685;
+      const destLon = dev?.longitude ?? 2.4280;
+
+      if (routeLayerRef.current) {
+        mapInstanceRef.current.removeLayer(routeLayerRef.current);
+      }
+      if (originMarkerRef.current) {
+        mapInstanceRef.current.removeLayer(originMarkerRef.current);
+      }
+
+      const originIcon = L.divIcon({
+        html: `<div style="background-color:#2563EB;color:white;font-size:10px;font-weight:800;padding:3px 7px;border-radius:8px;border:2px solid white;box-shadow:0 2px 8px rgba(0,0,0,0.4);white-space:nowrap;">🚩 Départ</div>`,
+        className: 'origin-route-marker',
+        iconSize: [70, 22],
+        iconAnchor: [35, 11]
+      });
+
+      originMarkerRef.current = L.marker([origin.lat, origin.lon], { icon: originIcon })
+        .addTo(mapInstanceRef.current)
+        .bindPopup(`<b>Départ :</b> ${origin.label}`)
+        .openPopup();
+
+      const computed = await computeRoadRoute(origin.lat, origin.lon, destLat, destLon);
+
+      const polyline = L.polyline(computed.points, {
+        color: '#10B981',
+        weight: 5,
+        opacity: 0.92
+      }).addTo(mapInstanceRef.current);
+
+      routeLayerRef.current = polyline;
+      mapInstanceRef.current.fitBounds(polyline.getBounds(), { padding: [55, 55] });
+
+      setActiveRouteInfo({
+        driverName: driver.full_name,
+        originLabel: origin.label,
+        originLat: origin.lat,
+        originLon: origin.lon,
+        destLat,
+        destLon,
+        distance: computed.distanceKm,
+        duration: `${computed.durationText}${computed.usedOsrm ? ' (Route réelle)' : ' (Estimé)'}`,
+        destination: `${driver.vehicle_plate || 'RB-Bénin'} - ${dev?.model || 'Terminal Android'}`
+      });
+    } finally {
+      setIsRouting(false);
     }
-
-    const waypoints: [number, number][] = [
-      [startLat, startLon],
-      [startLat + (destLat - startLat) * 0.3, startLon + (destLon - startLon) * 0.2],
-      [startLat + (destLat - startLat) * 0.7, startLon + (destLon - startLon) * 0.8],
-      [destLat, destLon]
-    ];
-
-    const polyline = L.polyline(waypoints, {
-      color: '#10B981',
-      weight: 5,
-      opacity: 0.9,
-      dashArray: '6, 8'
-    }).addTo(mapInstanceRef.current);
-
-    routeLayerRef.current = polyline;
-    mapInstanceRef.current.fitBounds(polyline.getBounds(), { padding: [50, 50] });
-
-    const distKm = (Math.sqrt(Math.pow(destLat - startLat, 2) + Math.pow(destLon - startLon, 2)) * 111).toFixed(1);
-    const durationMin = Math.max(2, Math.round(parseFloat(distKm) * 2.3));
-
-    setActiveRouteInfo({
-      driverName: driver.full_name,
-      distance: `${distKm} km`,
-      duration: `${durationMin} min (Trafic Google)`,
-      destination: `${driver.vehicle_plate || 'RB-Bénin'} - ${dev?.model || 'Terminal Android'}`
-    });
   };
 
   const toggleLayer = (key: keyof typeof layers) => {
@@ -597,6 +710,130 @@ export const LiveMapSection: React.FC<LiveMapSectionProps> = ({
         </div>
       </div>
 
+      {/* Origin Selection Panel for Itinerary */}
+      <div className={`p-3.5 rounded-2xl border space-y-3 ${
+        isDark ? 'bg-[#0B132B] border-[#1E3A5F]' : 'bg-white border-slate-200 shadow-sm'
+      }`}>
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-bold text-emerald-400 flex items-center gap-1.5">
+              <NavIcon className="w-3.5 h-3.5" />
+              <span>Point de départ de l’itinéraire :</span>
+            </span>
+
+            <button
+              type="button"
+              onClick={async () => {
+                setOriginMode('my_location');
+                setRouteError(null);
+                try {
+                  const pos = await getCurrentBrowserPosition();
+                  const chosen = { lat: pos.lat, lon: pos.lon, label: 'Ma position actuelle' };
+                  setOriginCoords(chosen);
+                  if (selectedDriverId) {
+                    const drv = drivers.find((d) => d.id === selectedDriverId);
+                    if (drv) handleTraceRouteForDriver(drv, chosen);
+                  }
+                } catch (err: any) {
+                  setRouteError(err?.message || 'Autorisez la géolocalisation du navigateur.');
+                }
+              }}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition ${
+                originMode === 'my_location'
+                  ? 'bg-emerald-600 border-emerald-500 text-white shadow'
+                  : isDark ? 'bg-[#070D1E] border-slate-700 text-slate-300' : 'bg-slate-100 border-slate-300 text-slate-700'
+              }`}
+            >
+              <LocateFixed className="w-3.5 h-3.5" />
+              <span>Ma position actuelle</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setOriginMode('search_place');
+                setRouteError(null);
+              }}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition ${
+                originMode === 'search_place'
+                  ? 'bg-cyan-600 border-cyan-500 text-white shadow'
+                  : isDark ? 'bg-[#070D1E] border-slate-700 text-slate-300' : 'bg-slate-100 border-slate-300 text-slate-700'
+              }`}
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>Chercher un lieu de départ</span>
+            </button>
+          </div>
+
+          {originCoords && (
+            <div className="text-[11px] font-mono text-cyan-300">
+              Départ actif : <b>{originCoords.label}</b> ({originCoords.lat.toFixed(4)}°, {originCoords.lon.toFixed(4)}°)
+            </div>
+          )}
+        </div>
+
+        {originMode === 'search_place' && (
+          <div className="space-y-2">
+            <form onSubmit={handleSearchPlace} className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                value={placeQuery}
+                onChange={(e) => setPlaceQuery(e.target.value)}
+                placeholder="Ex : Étoile Rouge Cotonou, Abomey-Calavi, Akpakpa, Porto-Novo..."
+                className={`flex-1 px-3 py-2 rounded-xl border text-xs focus:outline-none focus:border-cyan-500 ${
+                  isDark ? 'bg-[#070D1E] border-slate-700 text-white' : 'bg-slate-50 border-slate-300 text-slate-800'
+                }`}
+              />
+              <button
+                type="submit"
+                disabled={isSearchingPlace}
+                className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-50"
+              >
+                <Search className="w-3.5 h-3.5" />
+                <span>{isSearchingPlace ? 'Recherche...' : 'Rechercher lieu'}</span>
+              </button>
+            </form>
+
+            {placeResults.length > 0 && (
+              <div className={`rounded-xl border divide-y text-xs max-h-40 overflow-y-auto ${
+                isDark ? 'bg-[#070D1E] border-slate-700 divide-slate-800' : 'bg-slate-50 border-slate-200 divide-slate-200'
+              }`}>
+                {placeResults.map((place, idx) => (
+                  <button
+                    key={`${place.lat}-${place.lon}-${idx}`}
+                    type="button"
+                    onClick={() => {
+                      const shortName = place.displayName.split(',').slice(0, 2).join(', ');
+                      const chosen = { lat: place.lat, lon: place.lon, label: shortName };
+                      setOriginCoords(chosen);
+                      setPlaceResults([]);
+                      setPlaceQuery(shortName);
+                      const targetDrv =
+                        (selectedDriverId && drivers.find((d) => d.id === selectedDriverId)) || drivers[0];
+                      if (targetDrv) {
+                        handleTraceRouteForDriver(targetDrv, chosen);
+                      } else if (mapInstanceRef.current) {
+                        mapInstanceRef.current.flyTo([chosen.lat, chosen.lon], 15);
+                      }
+                    }}
+                    className={`w-full text-left px-3 py-2 flex items-center justify-between gap-2 transition ${
+                      isDark ? 'hover:bg-slate-800 text-slate-200' : 'hover:bg-slate-200 text-slate-800'
+                    }`}
+                  >
+                    <span className="truncate">{place.displayName}</span>
+                    <span className="text-[10px] font-mono text-emerald-400 shrink-0">Choisir</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {routeError && (
+          <div className="text-xs text-amber-400 font-semibold">{routeError}</div>
+        )}
+      </div>
+
       {/* Active Air Quality Banner */}
       {layers.airQuality && airQuality && (
         <div className={`p-3.5 rounded-2xl border flex flex-wrap items-center justify-between gap-3 text-xs ${
@@ -630,7 +867,7 @@ export const LiveMapSection: React.FC<LiveMapSectionProps> = ({
             </div>
             <div>
               <div className="text-sm font-bold text-emerald-300">
-                Itinéraire Tracé vers : {activeRouteInfo.driverName}
+                Itinéraire : {activeRouteInfo.originLabel} → {activeRouteInfo.driverName}
               </div>
               <div className="text-xs text-emerald-200/80">
                 Véhicule : {activeRouteInfo.destination}
@@ -638,18 +875,37 @@ export const LiveMapSection: React.FC<LiveMapSectionProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-6 font-mono font-bold text-xs">
+          <div className="flex flex-wrap items-center gap-4 font-mono font-bold text-xs">
             <div>
-              <span className="text-slate-400 block text-[10px] uppercase">Distance QG</span>
+              <span className="text-slate-400 block text-[10px] uppercase">Distance</span>
               <span className="text-base text-white">{activeRouteInfo.distance}</span>
             </div>
             <div>
               <span className="text-slate-400 block text-[10px] uppercase">Temps Estimé</span>
               <span className="text-base text-emerald-400">{activeRouteInfo.duration}</span>
             </div>
+            <a
+              href={`https://www.google.com/maps/dir/?api=1&origin=${activeRouteInfo.originLat},${activeRouteInfo.originLon}&destination=${activeRouteInfo.destLat},${activeRouteInfo.destLon}&travelmode=driving`}
+              target="_blank"
+              rel="noreferrer"
+              className="text-xs px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition flex items-center gap-1 font-sans"
+            >
+              <span>Navigation Google Maps</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
             <button
-              onClick={() => setActiveRouteInfo(null)}
-              className="text-xs px-3 py-1.5 rounded-lg bg-emerald-800/60 hover:bg-emerald-700 text-white transition"
+              onClick={() => {
+                setActiveRouteInfo(null);
+                if (routeLayerRef.current && mapInstanceRef.current) {
+                  mapInstanceRef.current.removeLayer(routeLayerRef.current);
+                  routeLayerRef.current = null;
+                }
+                if (originMarkerRef.current && mapInstanceRef.current) {
+                  mapInstanceRef.current.removeLayer(originMarkerRef.current);
+                  originMarkerRef.current = null;
+                }
+              }}
+              className="text-xs px-3 py-1.5 rounded-lg bg-emerald-800/60 hover:bg-emerald-700 text-white transition font-sans"
             >
               Fermer
             </button>
@@ -733,10 +989,11 @@ export const LiveMapSection: React.FC<LiveMapSectionProps> = ({
                         e.stopPropagation();
                         handleTraceRouteForDriver(driver);
                       }}
-                      className="py-1.5 px-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold transition flex items-center justify-center gap-1 shadow"
+                      disabled={isRouting}
+                      className="py-1.5 px-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold transition flex items-center justify-center gap-1 shadow disabled:opacity-50"
                     >
                       <NavIcon className="w-3 h-3" />
-                      <span>Itinéraire</span>
+                      <span>{isRouting && selectedDriverId === driver.id ? 'Calcul...' : 'Itinéraire'}</span>
                     </button>
 
                     <button

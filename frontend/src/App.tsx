@@ -11,7 +11,8 @@ import {
   CreditCard, 
   Sliders,
   MapPin,
-  Eye
+  Eye,
+  ArrowLeft
 } from 'lucide-react';
 
 import { Driver, Device } from './types';
@@ -210,6 +211,79 @@ export function App() {
       }
     } catch {
       showToast("Erreur réseau lors de la révocation des droits.", 'error');
+    } finally {
+      setLoadingActionId(null);
+    }
+  };
+
+  // Désinstaller à distance l'application LockER sur un appareil enregistré
+  const handleUninstallDevice = async (driver: Driver, device: Device) => {
+    if (
+      !confirm(
+        `Désinstaller l'application LockER sur ${device.model} (${device.imei}) de ${driver.full_name} ?\n\nCette action révoquera d'abord les droits Device Owner / Admin, déverrouillera le téléphone puis déclenchera la désinstallation sur l'appareil.`
+      )
+    ) {
+      return;
+    }
+
+    setLoadingActionId(driver.id);
+    const cleanUrl = apiUrl.replace(/\/$/, '');
+    try {
+      const res = await secureFetch(`${cleanUrl}/api/v1/devices/${encodeURIComponent(device.imei)}/uninstall`, {
+        method: 'POST'
+      });
+      if (res.ok) {
+        showToast(`🗑️ Ordre de désinstallation envoyé à ${device.model} (${device.imei}).`, 'info');
+        fetchData();
+      } else {
+        showToast("Impossible d'envoyer l'ordre de désinstallation.", 'error');
+      }
+    } catch {
+      showToast("Erreur réseau lors de la demande de désinstallation.", 'error');
+    } finally {
+      setLoadingActionId(null);
+    }
+  };
+
+  // Envoyer une action distante ciblée à un appareil enregistré (GPS, Alarme, Message, Sync)
+  const handleSendDeviceCommand = async (
+    driver: Driver,
+    device: Device,
+    action: 'PING_GPS' | 'RING_ALARM' | 'SHOW_MESSAGE' | 'SYNC_NOW'
+  ) => {
+    let message: string | undefined;
+    let title: string | undefined;
+
+    if (action === 'SHOW_MESSAGE') {
+      const input = prompt(`Message administrateur à afficher sur ${device.model} (${driver.full_name}) :`, 'Merci de contacter le bureau LockER.');
+      if (!input || !input.trim()) return;
+      message = input.trim();
+      title = 'Message Administrateur LockER';
+    } else if (action === 'RING_ALARM') {
+      message = 'Localisation sonore déclenchée par l’administrateur';
+    }
+
+    setLoadingActionId(driver.id);
+    const cleanUrl = apiUrl.replace(/\/$/, '');
+    try {
+      const res = await secureFetch(`${cleanUrl}/api/v1/devices/${encodeURIComponent(device.imei)}/command`, {
+        method: 'POST',
+        body: JSON.stringify({ action, message, title })
+      });
+      if (res.ok) {
+        const labels: Record<typeof action, string> = {
+          PING_GPS: '📍 Ping GPS envoyé',
+          RING_ALARM: '🔔 Sonnerie d’alerte déclenchée',
+          SHOW_MESSAGE: '💬 Message envoyé à l’appareil',
+          SYNC_NOW: '🔄 Synchronisation forcée envoyée'
+        };
+        showToast(`${labels[action]} sur ${device.model}.`, 'info');
+        fetchData();
+      } else {
+        showToast(`Échec de l'action ${action} sur ${device.model}.`, 'error');
+      }
+    } catch {
+      showToast("Erreur réseau lors de l'envoi de la commande.", 'error');
     } finally {
       setLoadingActionId(null);
     }
@@ -433,6 +507,8 @@ export function App() {
                 theme={theme}
                 onToggleLock={handleToggleLock}
                 onRevokeDeviceRights={handleRevokeDeviceRights}
+                onUninstallDevice={handleUninstallDevice}
+                onSendDeviceCommand={handleSendDeviceCommand}
                 onOpenEditModal={(driver) => {
                   setEditingDriver(driver);
                   setEditForm({
@@ -490,6 +566,8 @@ export function App() {
               theme={theme}
               onToggleLock={handleToggleLock}
               onRevokeDeviceRights={handleRevokeDeviceRights}
+              onUninstallDevice={handleUninstallDevice}
+              onSendDeviceCommand={handleSendDeviceCommand}
               onOpenEditModal={(driver) => {
                 setEditingDriver(driver);
                 setEditForm({
@@ -525,6 +603,7 @@ export function App() {
             devices={devices}
             drivers={drivers}
             theme={theme}
+            initialDriverId={selectedDriverForAction?.id ?? null}
             onSelectDriverForAction={(driver) => {
               setSelectedDriverForAction(driver);
             }}
@@ -592,6 +671,8 @@ export function App() {
               theme={theme}
               onToggleLock={handleToggleLock}
               onRevokeDeviceRights={handleRevokeDeviceRights}
+              onUninstallDevice={handleUninstallDevice}
+              onSendDeviceCommand={handleSendDeviceCommand}
               onOpenEditModal={(driver) => setEditingDriver(driver)}
               onDeleteDriver={handleDeleteDriver}
               onOpenPaymentModal={(driver) => {
@@ -627,7 +708,20 @@ export function App() {
               </p>
             </div>
 
-            <div className="flex justify-center pt-2">
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setActiveSection('dashboard')}
+                className={`px-5 py-3 rounded-2xl font-bold text-xs border transition flex items-center gap-2 active:scale-95 ${
+                  isDark
+                    ? 'bg-[#0B132B] border-[#1E3A5F] hover:bg-slate-800 text-slate-200'
+                    : 'bg-white border-slate-300 hover:bg-slate-50 text-slate-700'
+                }`}
+              >
+                <ArrowLeft className="w-4 h-4 text-emerald-400" />
+                <span>Retour au Tableau de Bord</span>
+              </button>
+
               <button
                 onClick={() => setShowLockScreenPreview(true)}
                 className="px-6 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs shadow-xl shadow-emerald-600/30 transition flex items-center gap-2 active:scale-95"

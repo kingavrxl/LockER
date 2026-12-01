@@ -1,6 +1,7 @@
 import React from 'react';
 import { 
   X, 
+  ArrowLeft,
   Lock, 
   ShieldCheck, 
   PhoneCall, 
@@ -35,16 +36,34 @@ export const LockScreenPreviewModal: React.FC<LockScreenPreviewModalProps> = ({
   const dailyRate = driver?.daily_rate_xof || 5000;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
-      <div className="relative flex flex-col items-center max-w-sm w-full my-auto animate-scale-up">
-        
-        {/* Close Button Top Right */}
-        <button
-          onClick={onClose}
-          className="absolute -top-12 right-0 p-2 text-white/70 hover:text-white transition"
-        >
-          <X className="w-6 h-6" />
-        </button>
+    <div
+      className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto"
+      onClick={onClose}
+    >
+      <div
+        className="relative flex flex-col items-center max-w-sm w-full my-auto animate-scale-up gap-3"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Top Bar with prominent Back & Close buttons */}
+        <div className="w-full flex items-center justify-between px-1">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 rounded-xl bg-[#0B152B] hover:bg-slate-800 text-white text-xs font-bold border border-[#2A3B5E] shadow-lg flex items-center gap-1.5 transition active:scale-95"
+          >
+            <ArrowLeft className="w-4 h-4 text-emerald-400" />
+            <span>Retour</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onClose}
+            title="Fermer l'aperçu"
+            className="p-2 rounded-xl bg-[#0B152B] hover:bg-slate-800 text-slate-300 hover:text-white border border-[#2A3B5E] transition"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
 
         {/* Realistic Smartphone Bezel */}
         <div className="w-[320px] sm:w-[350px] h-[660px] bg-[#0E1526] rounded-[48px] p-3 shadow-2xl border-4 border-[#2A3B5E] relative flex flex-col shadow-emerald-500/10">
