@@ -8,17 +8,24 @@ import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.UserManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.telecom.TelecomManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.locker.agent.receiver.LockerDeviceAdminReceiver
 import com.locker.agent.ui.LockScreenActivity
+import com.locker.agent.ui.RemoteAlertActivity
 import com.locker.agent.util.NetworkConfig
 
 class LockerPolicyManager(private val context: Context) {
@@ -29,7 +36,42 @@ class LockerPolicyManager(private val context: Context) {
     companion object {
         private const val TAG = "LockerPolicyManager"
         private const val LOCK_CHANNEL_ID = "locker_lock_channel"
+        private const val ALERT_CHANNEL_ID = "locker_alert_channel"
         private const val LOCK_NOTIF_ID = 9999
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        @Volatile
+        private var activeRingtone: Ringtone? = null
+        @Volatile
+        private var stopAlarmRunnable: Runnable? = null
+
+        fun stopRingAlarm(context: Context? = null) {
+            try {
+                stopAlarmRunnable?.let { mainHandler.removeCallbacks(it) }
+                stopAlarmRunnable = null
+            } catch (_: Exception) {
+            }
+            try {
+                activeRingtone?.let {
+                    if (it.isPlaying) it.stop()
+                }
+            } catch (_: Exception) {
+            }
+            activeRingtone = null
+            if (context != null) {
+                try {
+                    val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                        vm?.defaultVibrator
+                    } else {
+                        @Suppress("DEPRECATION")
+                        context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                    }
+                    vib?.cancel()
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     fun isDeviceOwner(): Boolean {
@@ -334,7 +376,8 @@ class LockerPolicyManager(private val context: Context) {
 
     /**
      * Révoque exclusivement sur ordre de l'administrateur tous les droits de LockER
-     * (Device Owner, Device Admin, restrictions et verrouillages) afin de libérer l'appareil.
+     * (Device Owner, Device Admin, restrictions et verrouillages) tout en conservant
+     * la liaison serveur active afin que les commandes ultérieures (ex: Désinstaller) fonctionnent.
      */
     fun revokeAllRightsAndUnenroll() {
         val prefs = context.getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
@@ -342,8 +385,6 @@ class LockerPolicyManager(private val context: Context) {
             .putBoolean("admin_revocation_allowed", true)
             .putBoolean("rights_locked", false)
             .putBoolean("is_locked", false)
-            .putBoolean("server_removed", true)
-            .remove("device_auth_token")
             .apply()
 
         unlockDevice()
@@ -389,103 +430,253 @@ class LockerPolicyManager(private val context: Context) {
             }
         }
 
-        try {
-            val wm = androidx.work.WorkManager.getInstance(context.applicationContext)
-            wm.cancelUniqueWork("locker_offline_lease_check")
-            wm.cancelUniqueWork("locker_service_watchdog")
-            wm.cancelUniqueWork("locker_post_provisioning")
-        } catch (_: Exception) {
-        }
-
-        try {
-            context.stopService(Intent(context.applicationContext, com.locker.agent.service.LockerPersistentService::class.java))
-        } catch (_: Exception) {
-        }
-
         val revokedBroadcast = Intent("com.locker.agent.ACTION_RIGHTS_REVOKED").apply {
             setPackage(context.packageName)
         }
         context.sendBroadcast(revokedBroadcast)
-        Log.i(TAG, "Révocation complète des droits LockER terminée.")
+        Log.i(TAG, "Révocation complète des droits LockER terminée (liaison distante maintenue).")
     }
 
     /**
-     * Révoque les droits MDM/Admin puis déclenche la désinstallation système de LockER.
+     * Révoque les droits MDM/Admin, attend la libération effective par Android, puis
+     * affiche l'invitation système et la bannière/activité de désinstallation de LockER.
      */
     fun uninstallLockERApp() {
+        val appCtx = context.applicationContext
         revokeAllRightsAndUnenroll()
-        val delIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}")).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        }
+
+        Thread {
+            // Laisser Android finaliser la suppression Device Admin avant ACTION_DELETE
+            var attempts = 0
+            while ((isDeviceOwner() || isAdminActive()) && attempts < 10) {
+                try {
+                    Thread.sleep(250)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                attempts++
+            }
+            try {
+                Thread.sleep(350)
+            } catch (_: InterruptedException) {
+            }
+
+            val delIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${appCtx.packageName}")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+
+            try {
+                val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val ch = NotificationChannel(ALERT_CHANNEL_ID, "Alertes LockER", NotificationManager.IMPORTANCE_HIGH)
+                    nm.createNotificationChannel(ch)
+                }
+                val pi = PendingIntent.getActivity(
+                    appCtx,
+                    1009,
+                    delIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notif = NotificationCompat.Builder(appCtx, ALERT_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.ic_menu_delete)
+                    .setContentTitle("Désinstallation LockER ordonnée")
+                    .setContentText("Appuyez ici pour désinstaller LockER Agent.")
+                    .setPriority(NotificationCompat.PRIORITY_MAX)
+                    .setFullScreenIntent(pi, true)
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .build()
+                nm.notify(9902, notif)
+            } catch (e: Exception) {
+                Log.d(TAG, "uninstall notif: ${e.message}")
+            }
+
+            LockOverlayManager.showAdminBanner(
+                context = appCtx,
+                title = "🗑️ Désinstallation LockER ordonnée",
+                message = "Les droits d'administration ont été libérés. Appuyez ci-dessous pour supprimer l'application.",
+                accentHex = "#EF4444",
+                primaryButtonLabel = "Désinstaller maintenant"
+            ) {
+                try {
+                    appCtx.startActivity(delIntent)
+                } catch (e: Exception) {
+                    Log.w(TAG, "overlay ACTION_DELETE: ${e.message}")
+                }
+            }
+
+            try {
+                appCtx.startActivity(
+                    RemoteAlertActivity.createIntent(
+                        appCtx,
+                        RemoteAlertActivity.MODE_UNINSTALL,
+                        "Désinstallation ordonnée par l'administrateur",
+                        "Les droits LockER ont été révoqués. Confirmez la désinstallation de l'application sur cet appareil."
+                    )
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "RemoteAlertActivity uninstall: ${e.message}")
+                try {
+                    appCtx.startActivity(delIntent)
+                } catch (e2: Exception) {
+                    Log.w(TAG, "startActivity ACTION_DELETE fallback: ${e2.message}")
+                }
+            }
+        }.start()
+    }
+
+    fun triggerRingAlarm(reason: String) {
+        val appCtx = context.applicationContext
+        val cleanReason = reason.ifBlank { "Localisation sonore déclenchée par l'administrateur." }
+        stopRingAlarm(appCtx)
+
         try {
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (am != null) {
+                val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+                val curVol = am.getStreamVolume(AudioManager.STREAM_ALARM)
+                val targetVol = maxOf(curVol, (maxVol * 85) / 100)
+                am.setStreamVolume(AudioManager.STREAM_ALARM, targetVol, 0)
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "AudioManager boost: ${e.message}")
+        }
+
+        try {
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val ringtone = RingtoneManager.getRingtone(appCtx, uri)
+            if (ringtone != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    ringtone.audioAttributes = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    ringtone.isLooping = true
+                }
+                activeRingtone = ringtone
+                ringtone.play()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "triggerRingAlarm: ${e.message}")
+        }
+
+        try {
+            val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = appCtx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                appCtx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            if (vib != null && vib.hasVibrator()) {
+                val pattern = longArrayOf(0, 600, 300, 600, 300)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vib.vibrate(VibrationEffect.createWaveform(pattern, 0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    vib.vibrate(pattern, 0)
+                }
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "vibrator alarm: ${e.message}")
+        }
+
+        val stopper = Runnable {
+            stopRingAlarm(appCtx)
+            LockOverlayManager.hideAdminBanner(appCtx)
+        }
+        stopAlarmRunnable = stopper
+        mainHandler.postDelayed(stopper, 25_000L)
+
+        showAdminAlertUi(
+            mode = RemoteAlertActivity.MODE_ALARM,
+            title = "🔔 ALERTE SONORE LOCKER",
+            message = cleanReason,
+            accentHex = "#F59E0B",
+            buttonLabel = "🔇 Arrêter l'alarme"
+        ) {
+            stopRingAlarm(appCtx)
+        }
+    }
+
+    fun showAdminMessage(title: String, message: String) {
+        val cleanTitle = title.ifBlank { "Message Administrateur LockER" }
+        val cleanMsg = message.ifBlank { "Veuillez contacter votre gestionnaire de flotte." }
+        showAdminAlertUi(
+            mode = RemoteAlertActivity.MODE_MESSAGE,
+            title = cleanTitle,
+            message = cleanMsg,
+            accentHex = "#10B981",
+            buttonLabel = "✓ J'ai lu"
+        )
+    }
+
+    private fun showAdminAlertUi(
+        mode: String,
+        title: String,
+        message: String,
+        accentHex: String,
+        buttonLabel: String,
+        onOverlayAction: (() -> Unit)? = null
+    ) {
+        val appCtx = context.applicationContext
+        val alertIntent = RemoteAlertActivity.createIntent(appCtx, mode, title, message)
+
+        try {
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val ch = NotificationChannel("locker_alert_channel", "Alertes LockER", NotificationManager.IMPORTANCE_HIGH)
+                val ch = NotificationChannel(ALERT_CHANNEL_ID, "Alertes LockER", NotificationManager.IMPORTANCE_HIGH)
                 nm.createNotificationChannel(ch)
             }
             val pi = PendingIntent.getActivity(
-                context,
-                1009,
-                delIntent,
+                appCtx,
+                (System.currentTimeMillis() % 10000).toInt() + 2000,
+                alertIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val notif = NotificationCompat.Builder(context, "locker_alert_channel")
-                .setSmallIcon(android.R.drawable.ic_menu_delete)
-                .setContentTitle("Désinstallation LockER ordonnée")
-                .setContentText("Appuyez ici pour confirmer la suppression de LockER Agent.")
+            val notif = NotificationCompat.Builder(appCtx, ALERT_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle(title)
+                .setContentText(message)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setFullScreenIntent(pi, true)
                 .setContentIntent(pi)
                 .setAutoCancel(true)
                 .build()
-            nm.notify(9902, notif)
-        } catch (e: Exception) {
-            Log.d(TAG, "uninstall notif: ${e.message}")
-        }
-        try {
-            context.startActivity(delIntent)
-        } catch (e: Exception) {
-            Log.w(TAG, "startActivity ACTION_DELETE: ${e.message}")
-        }
-    }
-
-    fun triggerRingAlarm(reason: String) {
-        showAdminMessage("🔔 ALERTE SONORE LOCKER", reason.ifBlank { "Signal d'alerte déclenché par l'administrateur." })
-        try {
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            val ringtone = RingtoneManager.getRingtone(context, uri)
-            ringtone?.play()
-            Handler(Looper.getMainLooper()).postDelayed({
-                try {
-                    if (ringtone?.isPlaying == true) ringtone.stop()
-                } catch (_: Exception) {
-                }
-            }, 10_000L)
-        } catch (e: Exception) {
-            Log.w(TAG, "triggerRingAlarm: ${e.message}")
-        }
-    }
-
-    fun showAdminMessage(title: String, message: String) {
-        try {
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val ch = NotificationChannel("locker_alert_channel", "Alertes LockER", NotificationManager.IMPORTANCE_HIGH)
-                nm.createNotificationChannel(ch)
-            }
-            val notif = NotificationCompat.Builder(context, "locker_alert_channel")
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle(title.ifBlank { "Message Administrateur LockER" })
-                .setContentText(message)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setAutoCancel(true)
-                .build()
             nm.notify((System.currentTimeMillis() % 10000).toInt() + 9000, notif)
         } catch (e: Exception) {
-            Log.w(TAG, "showAdminMessage: ${e.message}")
+            Log.w(TAG, "showAdminAlertUi notif: ${e.message}")
+        }
+
+        LockOverlayManager.showAdminBanner(
+            context = appCtx,
+            title = title,
+            message = message,
+            accentHex = accentHex,
+            primaryButtonLabel = buttonLabel,
+            onPrimaryClick = onOverlayAction
+        )
+
+        try {
+            val uiBroadcast = Intent("com.locker.agent.ACTION_ADMIN_ALERT").apply {
+                setPackage(appCtx.packageName)
+                putExtra("mode", mode)
+                putExtra("title", title)
+                putExtra("message", message)
+            }
+            appCtx.sendBroadcast(uiBroadcast)
+        } catch (_: Exception) {
+        }
+
+        try {
+            appCtx.startActivity(alertIntent)
+        } catch (e: Exception) {
+            Log.d(TAG, "RemoteAlertActivity start: ${e.message}")
         }
     }
 }

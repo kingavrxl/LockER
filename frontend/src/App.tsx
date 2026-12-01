@@ -191,7 +191,7 @@ export function App() {
   const handleRevokeDeviceRights = async (driver: Driver, device: Device) => {
     if (
       !confirm(
-        `Révoquer les droits LockER sur l'appareil ${device.model} (${device.imei}) de ${driver.full_name} ?\n\nSeul l'administrateur peut effectuer cette opération. L'appareil sera débloqué et ses droits Device Admin / Device Owner seront retirés pour permettre la désinstallation.`
+        `Révoquer les droits LockER sur l'appareil ${device.model} (${device.imei}) de ${driver.full_name} ?\n\nSeul l'administrateur peut effectuer cette opération. L'appareil sera débloqué et ses droits Device Admin / Device Owner seront retirés tout en gardant le terminal joignable.`
       )
     ) {
       return;
@@ -204,7 +204,12 @@ export function App() {
         method: 'POST'
       });
       if (res.ok) {
-        showToast(`🔓 Droits révoqués pour ${device.model} (${device.imei}).`, 'info');
+        const data = await res.json().catch(() => ({}));
+        const modeTxt = data?.push_sent ? 'transmis en direct (<50ms)' : 'en file (exécuté au prochain contact)';
+        const outdatedTxt = device.app_version && device.app_version !== '2.6.0'
+          ? ` — ⚠️ Appareil en v${device.app_version} (MàJ /install requise)`
+          : '';
+        showToast(`🔓 Révocation ${modeTxt} pour ${device.model}${outdatedTxt}.`, 'info');
         fetchData();
       } else {
         showToast("Impossible de révoquer les droits de cet appareil.", 'error');
@@ -220,7 +225,7 @@ export function App() {
   const handleUninstallDevice = async (driver: Driver, device: Device) => {
     if (
       !confirm(
-        `Désinstaller l'application LockER sur ${device.model} (${device.imei}) de ${driver.full_name} ?\n\nCette action révoquera d'abord les droits Device Owner / Admin, déverrouillera le téléphone puis déclenchera la désinstallation sur l'appareil.`
+        `Désinstaller l'application LockER sur ${device.model} (${device.imei}) de ${driver.full_name} ?\n\nCette action révoquera d'abord les droits Device Owner / Admin, déverrouillera le téléphone puis ouvrira la confirmation de désinstallation sur l'appareil.`
       )
     ) {
       return;
@@ -233,7 +238,12 @@ export function App() {
         method: 'POST'
       });
       if (res.ok) {
-        showToast(`🗑️ Ordre de désinstallation envoyé à ${device.model} (${device.imei}).`, 'info');
+        const data = await res.json().catch(() => ({}));
+        const modeTxt = data?.push_sent ? 'transmis en direct (<50ms)' : 'en file (exécuté au prochain contact)';
+        const outdatedTxt = device.app_version && device.app_version !== '2.6.0'
+          ? ` — ⚠️ Appareil en v${device.app_version} (MàJ /install requise)`
+          : '';
+        showToast(`🗑️ Ordre de désinstallation ${modeTxt} à ${device.model}${outdatedTxt}.`, 'info');
         fetchData();
       } else {
         showToast("Impossible d'envoyer l'ordre de désinstallation.", 'error');
@@ -271,14 +281,23 @@ export function App() {
         body: JSON.stringify({ action, message, title })
       });
       if (res.ok) {
+        const data = await res.json().catch(() => ({}));
         const labels: Record<typeof action, string> = {
-          PING_GPS: '📍 Ping GPS envoyé',
-          RING_ALARM: '🔔 Sonnerie d’alerte déclenchée',
-          SHOW_MESSAGE: '💬 Message envoyé à l’appareil',
-          SYNC_NOW: '🔄 Synchronisation forcée envoyée'
+          PING_GPS: '📍 Ping GPS',
+          RING_ALARM: '🔔 Alerte sonore',
+          SHOW_MESSAGE: '💬 Message admin',
+          SYNC_NOW: '🔄 Synchronisation forcée'
         };
-        showToast(`${labels[action]} sur ${device.model}.`, 'info');
+        const delivery = data?.push_sent ? 'exécuté en direct (<50ms)' : 'en file pour exécution au prochain contact';
+        const outdatedTxt = device.app_version && device.app_version !== '2.6.0'
+          ? ` — ⚠️ Appareil en v${device.app_version} (installez v2.6.0 sur /install)`
+          : '';
+        showToast(`${labels[action]} ${delivery} sur ${device.model}${outdatedTxt}.`, 'info');
         fetchData();
+        if (action === 'PING_GPS' || action === 'SYNC_NOW') {
+          window.setTimeout(() => fetchData(), 3000);
+          window.setTimeout(() => fetchData(), 8000);
+        }
       } else {
         showToast(`Échec de l'action ${action} sur ${device.model}.`, 'error');
       }

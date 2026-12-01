@@ -10,6 +10,7 @@ class DeviceRegisterRequest(BaseModel):
     model: Optional[str] = "Smartphone Android"
     app_version: Optional[str] = "1.0.0"
     device_token: Optional[str] = None
+    re_enroll: Optional[bool] = False
     driver_name: Optional[str] = None
     driver_phone: Optional[str] = None
     vehicle_plate: Optional[str] = None
@@ -29,6 +30,7 @@ class DeviceHeartbeatRequest(BaseModel):
     android_id: Optional[str] = None
     serial_number: Optional[str] = None
     device_token: Optional[str] = None
+    app_version: Optional[str] = None
     device_mode: Optional[str] = None
     permissions_granted: Optional[bool] = None
     battery_level: Optional[int] = None

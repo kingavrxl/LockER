@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -45,6 +47,7 @@ object LockOverlayManager {
 
     private var overlayView: View? = null
     private var pillView: View? = null
+    private var bannerView: View? = null
     private var currentReason: String = "Échéance journalière dépassée"
     private var currentSupportPhone: String = NetworkConfig.DEFAULT_SUPPORT_PHONE
 
@@ -118,6 +121,124 @@ object LockOverlayManager {
     private fun hideInternal(appCtx: Context) {
         removeFullOverlayInternal(appCtx)
         removeReturnPillInternal(appCtx)
+    }
+
+    /**
+     * Affiche une bannière flottante interactive (message administrateur, alarme sonore ou confirmation de désinstallation)
+     * au-dessus de n'importe quelle application lorsque SYSTEM_ALERT_WINDOW est accordé.
+     */
+    fun showAdminBanner(
+        context: Context,
+        title: String,
+        message: String,
+        accentHex: String = "#10B981",
+        primaryButtonLabel: String = "Fermer",
+        onPrimaryClick: (() -> Unit)? = null
+    ) {
+        val appCtx = context.applicationContext
+        if (!canDrawOverlays(appCtx)) return
+
+        mainHandler.post {
+            hideAdminBannerInternal(appCtx)
+            try {
+                val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
+                val card = LinearLayout(appCtx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(36, 32, 36, 32)
+                    background = GradientDrawable().apply {
+                        cornerRadius = 28f
+                        setColor(Color.parseColor("#F50B152B"))
+                        setStroke(3, Color.parseColor(accentHex))
+                    }
+                }
+
+                val tvTitle = TextView(appCtx).apply {
+                    text = title
+                    setTextColor(Color.parseColor(accentHex))
+                    textSize = 15f
+                    setTypeface(null, Typeface.BOLD)
+                }
+
+                val tvMsg = TextView(appCtx).apply {
+                    text = message
+                    setTextColor(Color.WHITE)
+                    textSize = 13f
+                    setPadding(0, 12, 0, 20)
+                }
+
+                val btnRow = LinearLayout(appCtx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                }
+
+                val btnClose = Button(appCtx).apply {
+                    text = "Fermer"
+                    setTextColor(Color.parseColor("#CBD5E1"))
+                    setBackgroundColor(Color.TRANSPARENT)
+                    setOnClickListener {
+                        hideAdminBannerInternal(appCtx)
+                    }
+                }
+
+                val btnAction = Button(appCtx).apply {
+                    text = primaryButtonLabel
+                    setTextColor(Color.WHITE)
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(28, 12, 28, 12)
+                    background = GradientDrawable().apply {
+                        cornerRadius = 18f
+                        setColor(Color.parseColor(accentHex))
+                    }
+                    setOnClickListener {
+                        hideAdminBannerInternal(appCtx)
+                        onPrimaryClick?.invoke()
+                    }
+                }
+
+                if (onPrimaryClick != null) {
+                    btnRow.addView(btnClose)
+                }
+                btnRow.addView(btnAction)
+
+                card.addView(tvTitle)
+                card.addView(tvMsg)
+                card.addView(btnRow)
+
+                val params = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    getWindowType(),
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    y = 64
+                }
+
+                wm.addView(card, params)
+                bannerView = card
+            } catch (e: Exception) {
+                Log.w(TAG, "showAdminBanner: ${e.message}")
+            }
+        }
+    }
+
+    fun hideAdminBanner(context: Context) {
+        val appCtx = context.applicationContext
+        mainHandler.post {
+            hideAdminBannerInternal(appCtx)
+        }
+    }
+
+    private fun hideAdminBannerInternal(appCtx: Context) {
+        val view = bannerView ?: return
+        bannerView = null
+        try {
+            val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            wm?.removeViewImmediate(view)
+        } catch (e: Exception) {
+            Log.d(TAG, "hideAdminBannerInternal: ${e.message}")
+        }
     }
 
     private fun getWindowType(): Int {

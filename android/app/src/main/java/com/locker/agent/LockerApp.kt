@@ -58,7 +58,7 @@ class LockerApp : Application() {
 
     companion object {
         private const val TAG = "LockerApp"
-        const val APP_VERSION = "2.5.0"
+        const val APP_VERSION = "2.6.0"
         private val syncLock = Any()
 
         private val httpClient = OkHttpClient.Builder()
@@ -320,20 +320,67 @@ class LockerApp : Application() {
                 Log.d(TAG, "collectTelemetry location: ${e.message}")
             }
 
+            var resolvedLat: Double? = bestLoc?.latitude
+            var resolvedLon: Double? = bestLoc?.longitude
+            if (resolvedLat == null || resolvedLon == null) {
+                val prefs = appCtx.getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+                val cachedLat = prefs.getString("last_lat", null)?.toDoubleOrNull()
+                val cachedLon = prefs.getString("last_lon", null)?.toDoubleOrNull()
+                if (cachedLat != null && cachedLon != null) {
+                    resolvedLat = cachedLat
+                    resolvedLon = cachedLon
+                }
+            }
+
             return TelemetrySnapshot(
                 batteryLevel = batteryLevel,
                 isNetworkConnected = isNetworkConnected,
                 networkOperator = networkOperator,
                 wifiSsid = wifiSsid,
                 localIp = localIp,
-                latitude = bestLoc?.latitude,
-                longitude = bestLoc?.longitude,
+                latitude = resolvedLat,
+                longitude = resolvedLon,
                 deviceMode = getDeviceMode(appCtx)
             )
         }
 
+        fun postTelemetryUpdate(context: Context, latitude: Double, longitude: Double) {
+            val appCtx = context.applicationContext
+            val prefs = appCtx.getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+            prefs.edit()
+                .putString("last_lat", latitude.toString())
+                .putString("last_lon", longitude.toString())
+                .putLong("last_loc_ms", System.currentTimeMillis())
+                .apply()
+
+            Thread {
+                try {
+                    val imei = resolveDeviceImei(appCtx)
+                    val token = prefs.getString("device_auth_token", "") ?: ""
+                    val telemetry = collectTelemetry(appCtx)
+                    val json = JSONObject().apply {
+                        put("latitude", latitude)
+                        put("longitude", longitude)
+                        put("battery_level", telemetry.batteryLevel)
+                        put("device_token", token)
+                        telemetry.localIp?.let { put("ip_address", it) }
+                        telemetry.networkOperator?.let { put("network_operator", it) }
+                        telemetry.wifiSsid?.let { put("wifi_ssid", it) }
+                    }
+                    val url = "${NetworkConfig.getServerUrl(appCtx)}/api/v1/devices/$imei/telemetry"
+                    val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+                    val req = Request.Builder().url(url).post(body).build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        Log.i(TAG, "Télémétrie GPS transmise ($latitude, $longitude) -> HTTP ${resp.code}")
+                    }
+                } catch (e: Exception) {
+                    Log.d(TAG, "postTelemetryUpdate: ${e.message}")
+                }
+            }.start()
+        }
+
         @SuppressLint("HardwareIds")
-        fun registerDeviceSync(context: Context): RegisterOutcome {
+        fun registerDeviceSync(context: Context, reEnroll: Boolean = false): RegisterOutcome {
             val appCtx = context.applicationContext
             synchronized(syncLock) {
                 return try {
@@ -355,6 +402,7 @@ class LockerApp : Application() {
                         put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
                         put("device_token", existingToken)
                         put("app_version", APP_VERSION)
+                        put("re_enroll", reEnroll)
                         put("device_mode", telemetry.deviceMode)
                         put("permissions_granted", areAllPermissionsGranted(appCtx))
                         put("battery_level", telemetry.batteryLevel)
@@ -388,17 +436,25 @@ class LockerApp : Application() {
                                 .putBoolean("server_removed", false)
                                 .apply()
 
+                            val policy = LockerPolicyManager(appCtx)
+                            val alreadyRevokedLocally = prefs.getBoolean("admin_revocation_allowed", false) &&
+                                !policy.isDeviceOwner() && !policy.isAdminActive()
+
                             if (uninstallReq) {
-                                LockerPolicyManager(appCtx).uninstallLockERApp()
-                            } else if (rightsRevoked) {
-                                LockerPolicyManager(appCtx).revokeAllRightsAndUnenroll()
-                            } else if (isLocked) {
-                                LockerPolicyManager(appCtx).lockDevice(
+                                val lastPromptMs = prefs.getLong("last_uninstall_prompt_ms", 0L)
+                                if (System.currentTimeMillis() - lastPromptMs > 30_000L) {
+                                    prefs.edit().putLong("last_uninstall_prompt_ms", System.currentTimeMillis()).apply()
+                                    policy.uninstallLockERApp()
+                                }
+                            } else if (rightsRevoked && !alreadyRevokedLocally) {
+                                policy.revokeAllRightsAndUnenroll()
+                            } else if (!rightsRevoked && isLocked) {
+                                policy.lockDevice(
                                     lockReason,
                                     NetworkConfig.getSupportPhone(appCtx)
                                 )
                             }
-                            Log.i(TAG, "Synchronisation Cloud réussie (IMEI=$returnedImei, mode=${telemetry.deviceMode}).")
+                            Log.i(TAG, "Synchronisation Cloud réussie (IMEI=$returnedImei, mode=${telemetry.deviceMode}, v=$APP_VERSION).")
                             RegisterOutcome(
                                 success = true,
                                 httpCode = response.code,
@@ -423,10 +479,10 @@ class LockerApp : Application() {
             }
         }
 
-        fun syncWithCloudNow(context: Context) {
+        fun syncWithCloudNow(context: Context, reEnroll: Boolean = false) {
             val appCtx = context.applicationContext
             Thread {
-                registerDeviceSync(appCtx)
+                registerDeviceSync(appCtx, reEnroll = reEnroll)
             }.start()
         }
 

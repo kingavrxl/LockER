@@ -222,7 +222,7 @@ export const FleetTable: React.FC<FleetTableProps> = ({
                             S/N : {dev?.serial_number || '-'}
                           </div>
                           {dev && (
-                            <div className="pt-0.5">
+                            <div className="pt-0.5 flex flex-wrap items-center gap-1">
                               {dev.uninstall_requested ? (
                                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 font-bold">
                                   Désinstallation ordonnée
@@ -244,6 +244,19 @@ export const FleetTable: React.FC<FleetTableProps> = ({
                                   Permissions partielles
                                 </span>
                               )}
+
+                              {dev.app_version && dev.app_version !== '2.6.0' ? (
+                                <span
+                                  title="Mettez à jour cet appareil via /install pour activer toutes les actions distantes v2.6.0"
+                                  className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold"
+                                >
+                                  v{dev.app_version} (MàJ /install)
+                                </span>
+                              ) : dev.app_version ? (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                  v{dev.app_version}
+                                </span>
+                              ) : null}
                             </div>
                           )}
                         </div>
@@ -313,7 +326,7 @@ export const FleetTable: React.FC<FleetTableProps> = ({
 
                       {/* Actions */}
                       <td className="py-3.5 px-4 text-right">
-                        <div className="inline-flex items-center gap-1.5">
+                        <div className="inline-flex flex-wrap justify-end items-center gap-1.5 max-w-[440px]">
                           
                           {/* Localiser (Itinéraire) */}
                           <button
@@ -412,34 +425,34 @@ export const FleetTable: React.FC<FleetTableProps> = ({
 
                               <button
                                 onClick={() => onRevokeDeviceRights(driver, dev)}
-                                disabled={Boolean(dev.rights_revoked) || loadingActionId === driver.id}
-                                title={dev.rights_revoked ? 'Droits déjà révoqués' : 'Révoquer exclusivement les droits LockER sur cet appareil'}
-                                className={`px-2.5 py-1.5 rounded-xl font-bold transition flex items-center gap-1 border ${
+                                disabled={loadingActionId === driver.id}
+                                title={dev.rights_revoked ? 'Relancer la révocation des droits LockER sur cet appareil' : 'Révoquer exclusivement les droits LockER sur cet appareil'}
+                                className={`px-2.5 py-1.5 rounded-xl font-bold transition flex items-center gap-1 border disabled:opacity-50 ${
                                   dev.rights_revoked
-                                    ? 'bg-slate-800/40 border-slate-800 text-slate-500 cursor-not-allowed'
+                                    ? 'bg-amber-500/10 hover:bg-amber-500/25 text-amber-300/80 border-amber-500/30'
                                     : 'bg-amber-500/15 hover:bg-amber-500/30 text-amber-300 border-amber-500/40'
                                 }`}
                               >
                                 <ShieldOff className="w-3 h-3" />
-                                <span>{dev.rights_revoked ? 'Révoqués' : 'Révoquer droits'}</span>
+                                <span>{dev.rights_revoked ? 'Relancer révoc.' : 'Révoquer droits'}</span>
                               </button>
 
                               <button
                                 onClick={() => onUninstallDevice(driver, dev)}
-                                disabled={Boolean(dev.uninstall_requested) || loadingActionId === driver.id}
+                                disabled={loadingActionId === driver.id}
                                 title={
                                   dev.uninstall_requested
-                                    ? 'Ordre de désinstallation déjà envoyé'
+                                    ? "Relancer la demande de désinstallation de LockER sur l'appareil"
                                     : "Désinstaller à distance l'application LockER sur cet appareil"
                                 }
-                                className={`px-2.5 py-1.5 rounded-xl font-bold transition flex items-center gap-1 border ${
+                                className={`px-2.5 py-1.5 rounded-xl font-bold transition flex items-center gap-1 border disabled:opacity-50 ${
                                   dev.uninstall_requested
-                                    ? 'bg-slate-800/40 border-slate-800 text-slate-500 cursor-not-allowed'
+                                    ? 'bg-rose-500/10 hover:bg-rose-500/25 text-rose-300/90 border-rose-500/30'
                                     : 'bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 border-rose-500/40'
                                 }`}
                               >
                                 <PackageX className="w-3 h-3" />
-                                <span>{dev.uninstall_requested ? 'Désinstallation...' : 'Désinstaller'}</span>
+                                <span>{dev.uninstall_requested ? 'Relancer désinst.' : 'Désinstaller'}</span>
                               </button>
                             </>
                           )}

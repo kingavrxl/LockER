@@ -14,10 +14,12 @@ from sqlalchemy import select, text
 from app.core.config import settings
 from app.core.database import engine, Base, AsyncSessionLocal
 from app.models.device import Device
+from app.models.device_command import DeviceCommand
 from app.models.payment_schedule import PaymentScheduleRule
 from app.api.v1.endpoints import drivers, devices, lock, webhooks, lockybee, rules, provisioning
 from app.api.v1.endpoints.devices import resolve_target_device
 from app.services.cloud_push_hub import CloudPushHub
+from app.services.lock_service import LockService
 from app.services.provisioning_qr import (
     build_deep_link_url,
     compute_apk_info,
@@ -121,8 +123,14 @@ async def device_websocket_endpoint(
     await websocket.accept()
     await CloudPushHub.register_socket(canonical_imei, websocket)
     try:
+        # Diffuser immédiatement toutes les commandes en attente dès la reconnexion WebSocket
+        async with AsyncSessionLocal() as session:
+            pending_cmds = await LockService.consume_pending_commands(session, canonical_imei)
+        for cmd in pending_cmds:
+            await websocket.send_json(cmd)
+
         while True:
-            # Réception du heartbeat et keepalive périodique
+            # Réception du heartbeat / ping applicatif et keepalive périodique
             data = await websocket.receive_text()
             await websocket.send_json({"status": "ack", "imei": canonical_imei})
     except WebSocketDisconnect:
@@ -226,9 +234,9 @@ async def mobile_install_page(request: Request, server_url: Optional[str] = Quer
 </head>
 <body>
   <div class="card">
-    <span class="badge">LockER MDM • Installation Universelle</span>
-    <h1>Ajouter cet appareil à LockER</h1>
-    <p>Compatible Android 8 à 16 (Samsung, Tecno, Infinix, Xiaomi, Oppo, Pixel…) sans réinitialisation.</p>
+    <span class="badge">LockER MDM v{html.escape(settings.LATEST_ANDROID_VERSION)} • Installation Universelle</span>
+    <h1>Installer ou mettre à jour LockER</h1>
+    <p>Compatible Android 8 à 16 (Samsung, Tecno, Infinix, Xiaomi, Oppo, Pixel…) sans réinitialisation. Si une version précédente (ex: v2.3.0) est déjà installée, installez simplement cet APK par-dessus pour la mettre à jour.</p>
 
     <a class="btn btn-primary" href="{safe_apk}">📥 1. Télécharger LockER Agent ({safe_size})</a>
     <a class="btn btn-secondary" href="{safe_deep_link}">⚡ 2. Connecter l'application au serveur</a>

@@ -72,16 +72,32 @@ class MainActivity : AppCompatActivity() {
 
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == "com.locker.agent.ACTION_RIGHTS_REVOKED") {
-                refreshIdentifiers()
-                refreshReadinessChecklist()
-                Toast.makeText(
-                    this@MainActivity,
-                    "Droits révoqués par l'administrateur.",
-                    Toast.LENGTH_LONG
-                ).show()
-            } else {
-                refreshWsStatusLabel()
+            when (intent?.action) {
+                "com.locker.agent.ACTION_RIGHTS_REVOKED" -> {
+                    refreshIdentifiers()
+                    refreshReadinessChecklist()
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Droits révoqués par l'administrateur.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                "com.locker.agent.ACTION_ADMIN_ALERT" -> {
+                    val mode = intent.getStringExtra("mode") ?: RemoteAlertActivity.MODE_MESSAGE
+                    val title = intent.getStringExtra("title") ?: "Message LockER"
+                    val msg = intent.getStringExtra("message") ?: ""
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle(title)
+                        .setMessage(msg)
+                        .setPositiveButton(if (mode == RemoteAlertActivity.MODE_ALARM) "🔇 Arrêter l'alarme" else "OK") { _, _ ->
+                            if (mode == RemoteAlertActivity.MODE_ALARM) {
+                                LockerPolicyManager.stopRingAlarm(this@MainActivity)
+                            }
+                            LockOverlayManager.hideAdminBanner(this@MainActivity)
+                        }
+                        .show()
+                }
+                else -> refreshWsStatusLabel()
             }
         }
     }
@@ -163,10 +179,8 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putBoolean("initial_permissions_prompted", true).apply()
             startGuidedPermissionFlow()
         } else {
-            syncWithCloud(reconnectWs = false)
-            if (!revokedByAdmin) {
-                LockerPersistentService.start(this)
-            }
+            syncWithCloud(reconnectWs = true, reEnroll = !revokedByAdmin)
+            LockerPersistentService.start(this)
         }
         updateLiveGps()
     }
@@ -184,7 +198,7 @@ class MainActivity : AppCompatActivity() {
             if (!LockerApp.areAllPermissionsGranted(this)) {
                 startGuidedPermissionFlow()
             } else {
-                syncWithCloud(reconnectWs = true)
+                syncWithCloud(reconnectWs = true, reEnroll = true)
             }
         }
     }
@@ -194,6 +208,7 @@ class MainActivity : AppCompatActivity() {
         val filter = IntentFilter().apply {
             addAction(LockerPersistentService.ACTION_STATUS_UPDATED)
             addAction("com.locker.agent.ACTION_RIGHTS_REVOKED")
+            addAction("com.locker.agent.ACTION_ADMIN_ALERT")
         }
         ContextCompat.registerReceiver(this, statusReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         refreshIdentifiers()
@@ -202,11 +217,8 @@ class MainActivity : AppCompatActivity() {
         requestActiveLocationFix()
         updateLiveGps()
         if (!isGuidedFlowRunning) {
-            val revokedByAdmin = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
-                .getBoolean("admin_revocation_allowed", false)
-            if (!revokedByAdmin) {
-                syncWithCloud(reconnectWs = false)
-            }
+            syncWithCloud(reconnectWs = false, reEnroll = false)
+            LockerPersistentService.start(this)
         }
     }
 
@@ -280,7 +292,7 @@ class MainActivity : AppCompatActivity() {
             if (!LockerApp.areAllPermissionsGranted(this)) {
                 startGuidedPermissionFlow()
             } else {
-                syncWithCloud(reconnectWs = true)
+                syncWithCloud(reconnectWs = true, reEnroll = true)
             }
             Toast.makeText(this, "Importation & synchronisation lancées...", Toast.LENGTH_SHORT).show()
         }
@@ -399,7 +411,7 @@ class MainActivity : AppCompatActivity() {
         }
         refreshReadinessChecklist()
         requestActiveLocationFix()
-        syncWithCloud(reconnectWs = true)
+        syncWithCloud(reconnectWs = true, reEnroll = true)
     }
 
     private fun launchAdminPrompt(guided: Boolean) {
@@ -607,12 +619,6 @@ class MainActivity : AppCompatActivity() {
 
         val allGranted = LockerApp.areAllPermissionsGranted(this)
         btnGrantAllAuto.visibility = if (allGranted) View.GONE else View.VISIBLE
-        if (allGranted) {
-            prefs.edit()
-                .putBoolean("rights_locked", true)
-                .putBoolean("admin_revocation_allowed", false)
-                .apply()
-        }
     }
 
     @SuppressLint("MissingPermission")
@@ -629,7 +635,7 @@ class MainActivity : AppCompatActivity() {
                     lm.getCurrentLocation(provider, null, ContextCompat.getMainExecutor(this)) { loc ->
                         if (loc != null) {
                             displayLocation(loc)
-                            syncWithCloud(reconnectWs = false)
+                            LockerApp.postTelemetryUpdate(this, loc.latitude, loc.longitude)
                         }
                     }
                 } else {
@@ -637,7 +643,7 @@ class MainActivity : AppCompatActivity() {
                     lm.requestSingleUpdate(provider, object : LocationListener {
                         override fun onLocationChanged(location: Location) {
                             displayLocation(location)
-                            syncWithCloud(reconnectWs = false)
+                            LockerApp.postTelemetryUpdate(this@MainActivity, location.latitude, location.longitude)
                         }
                         @Deprecated("Deprecated in Java")
                         override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
@@ -695,15 +701,15 @@ class MainActivity : AppCompatActivity() {
         refreshWsStatusLabel()
     }
 
-    private fun syncWithCloud(reconnectWs: Boolean) {
+    private fun syncWithCloud(reconnectWs: Boolean, reEnroll: Boolean = false) {
         tvCloudStatus.text = "● Connexion au Cloud LockER..."
         tvCloudStatus.setTextColor(Color.parseColor("#F59E0B"))
 
         Thread {
-            val outcome = LockerApp.registerDeviceSync(this)
+            val outcome = LockerApp.registerDeviceSync(this, reEnroll = reEnroll)
             val revoked = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
                 .getBoolean("admin_revocation_allowed", false)
-            if (outcome.success && !revoked) {
+            if (outcome.success) {
                 if (reconnectWs) {
                     LockerPersistentService.reconnect(this)
                 } else {

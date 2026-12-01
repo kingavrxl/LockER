@@ -255,6 +255,7 @@ class ProvisioningQRTests(unittest.IsolatedAsyncioTestCase):
                     {"action": "PING_GPS"},
                     {"action": "RING_ALARM", "message": "Test alarme"},
                     {"action": "SHOW_MESSAGE", "title": "Info Admin", "message": "Merci de contacter le bureau"},
+                    {"action": "SYNC_NOW"},
                 ):
                     cmd_res = await ac.post(
                         f"/api/v1/devices/{d1['imei']}/command",
@@ -265,6 +266,8 @@ class ProvisioningQRTests(unittest.IsolatedAsyncioTestCase):
                     cmd_json = cmd_res.json()
                     self.assertEqual(cmd_json["imei"], d1["imei"])
                     self.assertEqual(cmd_json["action"], action_payload["action"])
+                    self.assertTrue(cmd_json["queued"])
+                    self.assertIsNotNone(cmd_json["command_id"])
                     self.assertIn("push_sent", cmd_json)
 
                 unauth_uninst = await ac.post(f"/api/v1/devices/{d1['imei']}/uninstall")
@@ -275,15 +278,44 @@ class ProvisioningQRTests(unittest.IsolatedAsyncioTestCase):
                     headers=headers,
                 )
                 self.assertEqual(uninst_res.status_code, 200)
+                self.assertTrue(uninst_res.json()["queued"])
 
                 hb_after_uninst = await ac.post("/api/v1/devices/heartbeat", json={
                     "imei": d1["imei"],
                     "device_token": d1["auth_token"],
+                    "app_version": "2.6.0",
                 })
                 self.assertEqual(hb_after_uninst.status_code, 200)
-                self.assertTrue(hb_after_uninst.json()["uninstall_requested"])
-                self.assertTrue(hb_after_uninst.json()["rights_revoked"])
-                self.assertFalse(hb_after_uninst.json()["is_locked"])
+                hb_json = hb_after_uninst.json()
+                self.assertTrue(hb_json["uninstall_requested"])
+                self.assertTrue(hb_json["rights_revoked"])
+                self.assertFalse(hb_json["is_locked"])
+                self.assertEqual(hb_json["latest_app_version"], "2.6.0")
+                pending_actions = [c["action"] for c in hb_json["pending_commands"]]
+                self.assertEqual(
+                    pending_actions,
+                    ["PING_GPS", "RING_ALARM", "SHOW_MESSAGE", "SYNC_NOW", "UNINSTALL_APP"],
+                )
+
+                # Le second heartbeat ne doit plus renvoyer les commandes déjà délivrées
+                hb_second = await ac.post("/api/v1/devices/heartbeat", json={
+                    "imei": d1["imei"],
+                    "device_token": d1["auth_token"],
+                })
+                self.assertEqual(hb_second.status_code, 200)
+                self.assertEqual(hb_second.json()["pending_commands"], [])
+
+                # Ré-enrôlement explicite (re_enroll=True) réinitialise rights_revoked & uninstall_requested
+                re_enroll_res = await ac.post("/api/v1/devices/register", json={
+                    "imei": d1["imei"],
+                    "device_token": d1["auth_token"],
+                    "app_version": "2.6.0",
+                    "permissions_granted": True,
+                    "re_enroll": True,
+                })
+                self.assertEqual(re_enroll_res.status_code, 200)
+                self.assertFalse(re_enroll_res.json()["rights_revoked"])
+                self.assertFalse(re_enroll_res.json()["uninstall_requested"])
 
                 # Suppression conducteur 1 puis ré-enrôlement propre du même appareil
                 del_res = await ac.delete(f"/api/v1/drivers/{d1['driver_id']}", headers=headers)

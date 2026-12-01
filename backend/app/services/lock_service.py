@@ -1,9 +1,12 @@
+import json
 import logging
 from datetime import datetime, timezone, timedelta
+from typing import Any, Dict, List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update
 from app.models.driver import Driver, PaymentStatusEnum
 from app.models.device import Device
+from app.models.device_command import DeviceCommand
 from app.models.audit_log import AuditLog
 from app.services.cloud_push_hub import CloudPushHub
 from app.core.config import settings
@@ -21,19 +24,103 @@ def _format_utc_iso(dt: datetime) -> str:
 
 class LockService:
     @staticmethod
+    async def _queue_and_dispatch(
+        db: AsyncSession,
+        imei: str,
+        action: str,
+        payload_data: Optional[Dict[str, Any]] = None,
+    ) -> tuple[DeviceCommand, bool]:
+        """
+        Enregistre d'abord la commande en base PostgreSQL/SQLite (file d'attente fiable)
+        puis tente la diffusion WebSocket immédiate (sub-50ms).
+        Si l'appareil est hors-ligne au moment T, il la recevra au prochain heartbeat ou reconnexion WS.
+        """
+        data = dict(payload_data or {})
+        now = _naive_utcnow()
+        cmd = DeviceCommand(
+            device_imei=imei,
+            action=action,
+            title=data.get("title"),
+            message=data.get("message") or data.get("reason"),
+            payload_json=json.dumps(data, ensure_ascii=False) if data else None,
+            status="PENDING",
+            created_at=now,
+        )
+        db.add(cmd)
+        await db.flush()
+
+        ws_payload = {**data, "command_id": cmd.id}
+        push_sent = await CloudPushHub.send_command_to_device(imei, action, ws_payload)
+        if push_sent:
+            cmd.status = "DELIVERED"
+            cmd.delivered_at = _naive_utcnow()
+
+        return cmd, push_sent
+
+    @staticmethod
+    async def consume_pending_commands(
+        db: AsyncSession,
+        imei: str,
+        limit: int = 25,
+    ) -> List[Dict[str, Any]]:
+        """
+        Récupère toutes les commandes PENDING d'un appareil et les marque DELIVERED.
+        """
+        clean_imei = imei.strip()
+        res = await db.execute(
+            select(DeviceCommand)
+            .where(DeviceCommand.device_imei == clean_imei, DeviceCommand.status == "PENDING")
+            .order_by(DeviceCommand.id.asc())
+            .limit(limit)
+        )
+        rows = list(res.scalars().all())
+        if not rows:
+            return []
+
+        now = _naive_utcnow()
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            item: Dict[str, Any] = {
+                "command_id": row.id,
+                "action": row.action,
+                "imei": clean_imei,
+            }
+            if row.payload_json:
+                try:
+                    extra = json.loads(row.payload_json)
+                    if isinstance(extra, dict):
+                        item.update(extra)
+                except Exception:
+                    pass
+            if row.title and "title" not in item:
+                item["title"] = row.title
+            if row.message and "message" not in item:
+                item["message"] = row.message
+            row.status = "DELIVERED"
+            row.delivered_at = now
+            out.append(item)
+
+        await db.commit()
+        return out
+
+    @staticmethod
+    async def clear_pending_actions(db: AsyncSession, imei: str, actions: Optional[List[str]] = None) -> None:
+        now = _naive_utcnow()
+        stmt = (
+            update(DeviceCommand)
+            .where(DeviceCommand.device_imei == imei.strip(), DeviceCommand.status == "PENDING")
+        )
+        if actions:
+            stmt = stmt.where(DeviceCommand.action.in_(actions))
+        await db.execute(stmt.values(status="DELIVERED", delivered_at=now))
+
+    @staticmethod
     async def lock_driver_device(
         db: AsyncSession,
         driver_id: int,
         reason: str = "Paiement en retard de plus de 3 jours",
         performed_by: str = "SYSTEM"
     ) -> bool:
-        """
-        Verrouille l'appareil du conducteur :
-        1. Marque le statut en base (LOCKED)
-        2. Révocation immédiate de la validité locale
-        3. Envoie la commande Cloud Directe (sub-50ms via WebSocket)
-        4. Enregistre une trace d'audit conforme
-        """
         result = await db.execute(select(Driver).where(Driver.id == driver_id))
         driver = result.scalars().first()
         if not driver:
@@ -51,23 +138,22 @@ class LockService:
             device.is_locked = True
             device.lock_reason = reason
             device.locked_at = now
-            device.lease_expires_at = now  # Révocation immédiate du bail hors-ligne local
+            device.lease_expires_at = now
 
             payload = {
                 "reason": reason,
                 "support_phone": settings.SUPPORT_PHONE_NUMBER,
                 "driver_name": driver.full_name,
-                "driver_phone": driver.phone_number
+                "driver_phone": driver.phone_number,
             }
-            # Diffusion Cloud-Native directe (100% Hors Firebase)
-            push_sent = await CloudPushHub.send_command_to_device(device.imei, "LOCK", payload)
+            _, push_sent = await LockService._queue_and_dispatch(db, device.imei, "LOCK", payload)
 
         audit = AuditLog(
             driver_id=driver.id,
             device_imei=device.imei if device else None,
             action="LOCK_DEVICE",
             performed_by=performed_by,
-            details=f"Motif: {reason} | CloudPush Direct envoyé: {push_sent}"
+            details=f"Motif: {reason} | CloudPush Direct envoyé: {push_sent}",
         )
         db.add(audit)
         await db.commit()
@@ -80,12 +166,6 @@ class LockService:
         reason: str = "Paiement reçu avec succès",
         performed_by: str = "SYSTEM"
     ) -> bool:
-        """
-        Déverrouille immédiatement l'appareil :
-        1. Rétablit le statut UP_TO_DATE
-        2. Prolonge le bail de validité locale (72h)
-        3. Envoie la commande Cloud Directe UNLOCK (sub-50ms via WebSocket)
-        """
         result = await db.execute(select(Driver).where(Driver.id == driver_id))
         driver = result.scalars().first()
         if not driver:
@@ -104,23 +184,21 @@ class LockService:
             device.is_locked = False
             device.lock_reason = None
             device.unlocked_at = now
-            # Renouvellement du bail hors-ligne pour 72 heures
             new_lease = now + timedelta(hours=settings.OFFLINE_GRACE_PERIOD_HOURS)
             device.lease_expires_at = new_lease
 
             payload = {
                 "reason": reason,
-                "lease_expires_at": _format_utc_iso(new_lease)
+                "lease_expires_at": _format_utc_iso(new_lease),
             }
-            # Diffusion Cloud-Native directe (100% Hors Firebase)
-            push_sent = await CloudPushHub.send_command_to_device(device.imei, "UNLOCK", payload)
+            _, push_sent = await LockService._queue_and_dispatch(db, device.imei, "UNLOCK", payload)
 
         audit = AuditLog(
             driver_id=driver.id,
             device_imei=device.imei if device else None,
             action="UNLOCK_DEVICE",
             performed_by=performed_by,
-            details=f"Motif: {reason} | CloudPush Direct envoyé: {push_sent}"
+            details=f"Motif: {reason} | CloudPush Direct envoyé: {push_sent}",
         )
         db.add(audit)
         await db.commit()
@@ -128,14 +206,10 @@ class LockService:
 
     @staticmethod
     async def enforce_overdue_locks(db: AsyncSession) -> list[int]:
-        """
-        Contrôle d'audit automatique des impayés :
-        Verrouille automatiquement tout terminal dont le retard est >= 3 jours.
-        """
         result = await db.execute(
             select(Driver).where(
                 Driver.consecutive_overdue_days >= settings.OVERDUE_DAYS_BEFORE_LOCK,
-                Driver.current_status != PaymentStatusEnum.LOCKED
+                Driver.current_status != PaymentStatusEnum.LOCKED,
             )
         )
         overdue_drivers = result.scalars().all()
@@ -146,7 +220,7 @@ class LockService:
                 db=db,
                 driver_id=drv.id,
                 reason=f"Verrouillage automatique : impayé de {drv.consecutive_overdue_days} jours consécutifs",
-                performed_by="AUTO_LOCK_ENGINE"
+                performed_by="AUTO_LOCK_ENGINE",
             )
             if success:
                 locked_ids.append(drv.id)
@@ -159,11 +233,6 @@ class LockService:
         imei: str,
         performed_by: str = "ADMIN"
     ) -> dict | None:
-        """
-        Révoque exclusivement côté administrateur les droits MDM/Admin/Permissions
-        d'un terminal enregistré, libère tout verrouillage Kiosk et ordonne à l'agent
-        de retirer ses privilèges Device Owner / Device Admin.
-        """
         clean_imei = imei.strip()
         dev_res = await db.execute(select(Device).where(Device.imei == clean_imei))
         device = dev_res.scalars().first()
@@ -188,14 +257,14 @@ class LockService:
             "reason": "Droits LockER révoqués par l'administrateur",
             "rights_revoked": True,
         }
-        push_sent = await CloudPushHub.send_command_to_device(device.imei, "REVOKE_RIGHTS", payload)
+        cmd, push_sent = await LockService._queue_and_dispatch(db, device.imei, "REVOKE_RIGHTS", payload)
 
         audit = AuditLog(
             driver_id=device.driver_id,
             device_imei=device.imei,
             action="REVOKE_RIGHTS",
             performed_by=performed_by,
-            details=f"Révocation administrative des droits LockER | CloudPush envoyé: {push_sent}",
+            details=f"Révocation administrative des droits LockER | CloudPush envoyé: {push_sent} | Cmd #{cmd.id}",
         )
         db.add(audit)
         await db.commit()
@@ -205,6 +274,9 @@ class LockService:
             "driver_id": device.driver_id,
             "rights_revoked": True,
             "push_sent": push_sent,
+            "queued": True,
+            "command_id": cmd.id,
+            "app_version": device.app_version,
         }
 
     @staticmethod
@@ -213,10 +285,6 @@ class LockService:
         imei: str,
         performed_by: str = "ADMIN"
     ) -> dict | None:
-        """
-        Ordonne à un appareil enrôlé de libérer ses droits Device Owner/Admin,
-        retirer le verrouillage et lancer la désinstallation de l'application LockER.
-        """
         clean_imei = imei.strip()
         dev_res = await db.execute(select(Device).where(Device.imei == clean_imei))
         device = dev_res.scalars().first()
@@ -242,14 +310,14 @@ class LockService:
             "reason": "Désinstallation ordonnée par l'administrateur",
             "uninstall": True,
         }
-        push_sent = await CloudPushHub.send_command_to_device(device.imei, "UNINSTALL_APP", payload)
+        cmd, push_sent = await LockService._queue_and_dispatch(db, device.imei, "UNINSTALL_APP", payload)
 
         audit = AuditLog(
             driver_id=device.driver_id,
             device_imei=device.imei,
             action="UNINSTALL_DEVICE",
             performed_by=performed_by,
-            details=f"Ordre de désinstallation à distance | CloudPush envoyé: {push_sent}",
+            details=f"Ordre de désinstallation à distance | CloudPush envoyé: {push_sent} | Cmd #{cmd.id}",
         )
         db.add(audit)
         await db.commit()
@@ -259,6 +327,9 @@ class LockService:
             "driver_id": device.driver_id,
             "uninstall_requested": True,
             "push_sent": push_sent,
+            "queued": True,
+            "command_id": cmd.id,
+            "app_version": device.app_version,
         }
 
     @staticmethod
@@ -269,22 +340,19 @@ class LockService:
         payload_data: dict | None = None,
         performed_by: str = "ADMIN"
     ) -> dict | None:
-        """
-        Envoie une action de contrôle direct à un appareil (PING_GPS, RING_ALARM, SHOW_MESSAGE, SYNC_NOW).
-        """
         clean_imei = imei.strip()
         dev_res = await db.execute(select(Device).where(Device.imei == clean_imei))
         device = dev_res.scalars().first()
         if not device:
             return None
 
-        push_sent = await CloudPushHub.send_command_to_device(device.imei, action, payload_data or {})
+        cmd, push_sent = await LockService._queue_and_dispatch(db, device.imei, action, payload_data or {})
         audit = AuditLog(
             driver_id=device.driver_id,
             device_imei=device.imei,
             action=f"CMD_{action}",
             performed_by=performed_by,
-            details=f"Commande {action} | CloudPush envoyé: {push_sent}",
+            details=f"Commande {action} | CloudPush envoyé: {push_sent} | Cmd #{cmd.id}",
         )
         db.add(audit)
         await db.commit()
@@ -293,4 +361,7 @@ class LockService:
             "imei": device.imei,
             "action": action,
             "push_sent": push_sent,
+            "queued": True,
+            "command_id": cmd.id,
+            "app_version": device.app_version,
         }

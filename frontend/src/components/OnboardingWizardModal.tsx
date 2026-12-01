@@ -660,7 +660,7 @@ export const OnboardingWizardModal: React.FC<OnboardingWizardModalProps> = ({
                     </div>
                     <span className="text-[11px] font-mono font-semibold text-emerald-400 mt-2.5 flex items-center gap-1.5">
                       <Radio className="w-3.5 h-3.5 animate-pulse" />
-                      app-release.apk (v2.5.0)
+                      app-release.apk (v2.6.0)
                     </span>
                     {provisioningMeta?.apk_checksum_sha256_b64url && (
                       <span className={`text-[10px] font-mono mt-1 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>

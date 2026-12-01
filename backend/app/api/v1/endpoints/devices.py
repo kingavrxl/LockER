@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from app.core.database import get_db
 from app.core.auth import verify_admin_api_key, verify_enrollment_key
 from app.models.device import Device
+from app.models.device_command import DeviceCommand
 from app.models.driver import Driver, PaymentStatusEnum
 from app.models.payment import Payment
 from app.models.audit_log import AuditLog
@@ -226,6 +227,7 @@ def _apply_device_updates(
     resolved_ip: Optional[str],
     now: datetime,
     default_lease: datetime,
+    reset_revocation: bool = False,
 ) -> None:
     device.model = payload.model or device.model
     device.app_version = payload.app_version or device.app_version
@@ -233,9 +235,9 @@ def _apply_device_updates(
         device.device_mode = payload.device_mode
     if payload.permissions_granted is not None:
         device.permissions_granted = payload.permissions_granted
-        if payload.permissions_granted:
-            device.rights_revoked = False
-            device.uninstall_requested = False
+    if reset_revocation:
+        device.rights_revoked = False
+        device.uninstall_requested = False
     device.last_heartbeat = now
     if payload.latitude is not None:
         device.latitude = payload.latitude
@@ -284,6 +286,11 @@ async def register_device(
         if not device.auth_token:
             device.auth_token = secrets.token_hex(32)
 
+        # Réinitialiser uniquement lors d'une mise à jour d'APK, d'un ré-enrôlement explicite ou d'un terminal réattaché
+        upgraded = bool(payload.app_version and device.app_version and payload.app_version.strip() != device.app_version.strip())
+        was_orphan = device.driver_id is None
+        should_reset = bool(payload.re_enroll) or upgraded or was_orphan
+
         # Si le terminal était orphelin (driver_id supprimé auparavant), lui réattribuer un conducteur actif
         if device.driver_id is None:
             reattached_driver = await _create_driver_for_device(
@@ -312,7 +319,9 @@ async def register_device(
                 db, payload.serial_number, device.imei, exclude_device_id=device.id
             )
 
-        _apply_device_updates(device, payload, resolved_ip, now, default_lease)
+        _apply_device_updates(device, payload, resolved_ip, now, default_lease, reset_revocation=should_reset)
+        if should_reset:
+            await LockService.clear_pending_actions(db, device.imei, ["REVOKE_RIGHTS", "UNINSTALL_APP"])
         await db.commit()
         await db.refresh(device)
         return device
@@ -390,6 +399,8 @@ async def device_heartbeat(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Jeton de heartbeat matériel invalide.")
 
     device.last_heartbeat = now
+    if payload.app_version:
+        device.app_version = payload.app_version
     if payload.device_mode:
         device.device_mode = payload.device_mode
     if payload.permissions_granted is not None:
@@ -407,6 +418,7 @@ async def device_heartbeat(
     if payload.wifi_ssid:
         device.wifi_ssid = payload.wifi_ssid
 
+    pending_commands = await LockService.consume_pending_commands(db, device.imei)
     await db.commit()
     return {
         "status": "ok",
@@ -419,7 +431,9 @@ async def device_heartbeat(
         "latitude": device.latitude,
         "longitude": device.longitude,
         "imei": device.imei,
-        "auth_token": device.auth_token
+        "auth_token": device.auth_token,
+        "latest_app_version": settings.LATEST_ANDROID_VERSION,
+        "pending_commands": pending_commands,
     }
 
 
@@ -433,8 +447,7 @@ async def update_device_telemetry(
     Envoi continu des coordonnées GPS et de l'état de l'appareil.
     """
     clean_imei = imei.strip()
-    res = await db.execute(select(Device).where(Device.imei == clean_imei))
-    device = res.scalars().first()
+    device = await resolve_target_device(db, clean_imei)
     if not device:
         raise HTTPException(status_code=404, detail="Appareil non trouvé.")
 
@@ -574,6 +587,7 @@ async def purge_all_enrollments(
     Protégé par clé d'administration.
     """
     await db.execute(update(PaymentScheduleRule).values(driver_id=None))
+    deleted_commands = (await db.execute(delete(DeviceCommand))).rowcount or 0
     deleted_audits = (await db.execute(delete(AuditLog))).rowcount or 0
     deleted_payments = (await db.execute(delete(Payment))).rowcount or 0
     deleted_devices = (await db.execute(delete(Device))).rowcount or 0
@@ -582,6 +596,7 @@ async def purge_all_enrollments(
     return {
         "status": "purged",
         "deleted": {
+            "commands": deleted_commands,
             "audit_logs": deleted_audits,
             "payments": deleted_payments,
             "devices": deleted_devices,

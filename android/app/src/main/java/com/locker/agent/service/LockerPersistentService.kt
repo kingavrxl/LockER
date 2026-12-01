@@ -1,5 +1,6 @@
 package com.locker.agent.service
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -9,12 +10,14 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
@@ -45,7 +48,7 @@ class LockerPersistentService : Service() {
     private val client = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS) // 0 pour maintien WebSocket infini
-        .pingInterval(30, TimeUnit.SECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
         .build()
 
     private var activeWebSocket: WebSocket? = null
@@ -54,6 +57,7 @@ class LockerPersistentService : Service() {
     @Volatile
     private var freshLocation: Pair<Double, Double>? = null
     private var lastLocationFixAttemptMs: Long = 0L
+    private val processedCommandIds = LinkedHashSet<Long>()
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -119,22 +123,30 @@ class LockerPersistentService : Service() {
         }
     }
 
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var fgType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            if (hasFine || hasCoarse) {
+                fgType = fgType or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            }
+            try {
+                startForeground(NOTIF_ID, notification, fgType)
+            } catch (e: Exception) {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            }
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         try {
             policyManager = LockerPolicyManager(this)
             createNotificationChannel()
-
-            val notification = buildForegroundNotification()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIF_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                )
-            } else {
-                startForeground(NOTIF_ID, notification)
-            }
+            startForegroundCompat(buildForegroundNotification())
 
             if (policyManager.isDeviceOwner() && LockerApp.isDeviceProvisioned(this)) {
                 policyManager.setupDeviceOwnerPolicies()
@@ -162,6 +174,81 @@ class LockerPersistentService : Service() {
             .putBoolean("ws_connected", connected)
             .apply()
         sendBroadcast(Intent(ACTION_STATUS_UPDATED).setPackage(packageName))
+    }
+
+    private fun markCommandProcessedIfNew(commandId: Long): Boolean {
+        if (commandId <= 0L) return true
+        synchronized(processedCommandIds) {
+            if (processedCommandIds.contains(commandId)) {
+                return false
+            }
+            processedCommandIds.add(commandId)
+            if (processedCommandIds.size > 150) {
+                val first = processedCommandIds.firstOrNull()
+                if (first != null) processedCommandIds.remove(first)
+            }
+            return true
+        }
+    }
+
+    private fun handleServerCommand(json: JSONObject) {
+        val action = json.optString("action")
+        if (action.isBlank()) return
+
+        val commandId = json.optLong("command_id", -1L)
+        if (!markCommandProcessedIfNew(commandId)) {
+            Log.d(TAG, "Commande #$commandId ($action) déjà exécutée — ignorée.")
+            return
+        }
+
+        val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+        val reason = json.optString("reason", "Action administrative Cloud")
+        val supportPhone = json.optString("support_phone", NetworkConfig.getSupportPhone(applicationContext))
+
+        when (action) {
+            "LOCK" -> {
+                Log.w(TAG, "Ordre LOCK reçu (cmd=#$commandId) !")
+                policyManager.lockDevice(reason, supportPhone)
+            }
+            "UNLOCK" -> {
+                Log.i(TAG, "Ordre UNLOCK reçu (cmd=#$commandId) !")
+                policyManager.unlockDevice()
+            }
+            "RENEW_LEASE" -> {
+                val leaseExpiry = json.optString("lease_expires_at", "")
+                if (leaseExpiry.isNotBlank()) {
+                    prefs.edit().putString("lease_expires_at", leaseExpiry).apply()
+                    Log.i(TAG, "Bail local prolongé : $leaseExpiry")
+                }
+            }
+            "REVOKE_RIGHTS" -> {
+                Log.w(TAG, "Ordre REVOKE_RIGHTS reçu (cmd=#$commandId) !")
+                policyManager.revokeAllRightsAndUnenroll()
+            }
+            "UNINSTALL_APP" -> {
+                Log.w(TAG, "Ordre UNINSTALL_APP reçu (cmd=#$commandId) !")
+                prefs.edit().putLong("last_uninstall_prompt_ms", System.currentTimeMillis()).apply()
+                policyManager.uninstallLockERApp()
+            }
+            "PING_GPS" -> {
+                Log.i(TAG, "Ordre PING_GPS reçu (cmd=#$commandId) : acquisition GPS active + envoi immédiat !")
+                requestSingleLocationIfNeeded(force = true, uploadImmediately = true)
+            }
+            "SYNC_NOW" -> {
+                Log.i(TAG, "Ordre SYNC_NOW reçu (cmd=#$commandId) : synchronisation & GPS !")
+                requestSingleLocationIfNeeded(force = true, uploadImmediately = true)
+                LockerApp.syncWithCloudNow(applicationContext, reEnroll = false)
+            }
+            "RING_ALARM" -> {
+                val msg = json.optString("message", "Localisation sonore déclenchée par l'administrateur.")
+                policyManager.triggerRingAlarm(msg)
+            }
+            "SHOW_MESSAGE" -> {
+                val title = json.optString("title", "Message Administrateur LockER")
+                val msg = json.optString("message", "Veuillez contacter votre gestionnaire de flotte.")
+                policyManager.showAdminMessage(title, msg)
+            }
+        }
     }
 
     private fun startCloudWebSocketConnection() {
@@ -203,50 +290,8 @@ class LockerPersistentService : Service() {
                         override fun onMessage(webSocket: WebSocket, text: String) {
                             try {
                                 val json = JSONObject(text)
-                                val action = json.optString("action")
-                                val reason = json.optString("reason", "Action administrative Cloud")
-                                val supportPhone = json.optString("support_phone", NetworkConfig.getSupportPhone(applicationContext))
-
-                                when (action) {
-                                    "LOCK" -> {
-                                        Log.w(TAG, "Ordre LOCK direct sub-50ms reçu !")
-                                        policyManager.lockDevice(reason, supportPhone)
-                                    }
-                                    "UNLOCK" -> {
-                                        Log.i(TAG, "Ordre UNLOCK direct sub-50ms reçu !")
-                                        policyManager.unlockDevice()
-                                    }
-                                    "RENEW_LEASE" -> {
-                                        val leaseExpiry = json.optString("lease_expires_at", "")
-                                        if (leaseExpiry.isNotBlank()) {
-                                            prefs.edit().putString("lease_expires_at", leaseExpiry).apply()
-                                            Log.i(TAG, "Bail local prolongé : $leaseExpiry")
-                                        }
-                                    }
-                                    "REVOKE_RIGHTS" -> {
-                                        Log.w(TAG, "Ordre REVOKE_RIGHTS reçu de l'administrateur !")
-                                        policyManager.revokeAllRightsAndUnenroll()
-                                        stopSelf()
-                                    }
-                                    "UNINSTALL_APP" -> {
-                                        Log.w(TAG, "Ordre UNINSTALL_APP reçu de l'administrateur !")
-                                        policyManager.uninstallLockERApp()
-                                        stopSelf()
-                                    }
-                                    "PING_GPS", "SYNC_NOW" -> {
-                                        Log.i(TAG, "Ordre $action reçu : actualisation GPS & télémétrie !")
-                                        requestSingleLocationIfNeeded(force = true)
-                                        LockerApp.syncWithCloudNow(applicationContext)
-                                    }
-                                    "RING_ALARM" -> {
-                                        val msg = json.optString("message", "Localisation sonore déclenchée par l'administrateur.")
-                                        policyManager.triggerRingAlarm(msg)
-                                    }
-                                    "SHOW_MESSAGE" -> {
-                                        val title = json.optString("title", "Message LockER Admin")
-                                        val msg = json.optString("message", "Veuillez contacter votre gestionnaire de flotte.")
-                                        policyManager.showAdminMessage(title, msg)
-                                    }
+                                if (json.has("action")) {
+                                    handleServerCommand(json)
                                 }
                             } catch (e: Exception) {
                                 Log.e(TAG, "Erreur parsing message WebSocket: ${e.message}")
@@ -273,10 +318,25 @@ class LockerPersistentService : Service() {
                         }
                     }
 
-                    activeWebSocket = client.newWebSocket(request, listener)
+                    val ws = client.newWebSocket(request, listener)
+                    activeWebSocket = ws
 
+                    var elapsedMs = 0L
                     while (isActive && socketAlive) {
                         delay(5000)
+                        elapsedMs += 5000
+                        if (elapsedMs >= 20_000L && socketAlive) {
+                            elapsedMs = 0L
+                            val pingOk = try {
+                                ws.send("""{"type":"ping"}""")
+                            } catch (_: Exception) {
+                                false
+                            }
+                            if (!pingOk) {
+                                socketAlive = false
+                                updateWsState(false)
+                            }
+                        }
                     }
                 } catch (e: Exception) {
                     updateWsState(false)
@@ -294,7 +354,7 @@ class LockerPersistentService : Service() {
                 try {
                     val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
                     if (!prefs.getBoolean("server_removed", false)) {
-                        requestSingleLocationIfNeeded()
+                        requestSingleLocationIfNeeded(force = false, uploadImmediately = false)
 
                         val imei = LockerApp.resolveDeviceImei(applicationContext)
                         val token = prefs.getString("device_auth_token", "") ?: ""
@@ -310,6 +370,7 @@ class LockerPersistentService : Service() {
                                 put("imei", imei)
                                 put("android_id", androidId)
                                 put("device_token", token)
+                                put("app_version", LockerApp.APP_VERSION)
                                 put("device_mode", telemetry.deviceMode)
                                 put("permissions_granted", LockerApp.areAllPermissionsGranted(applicationContext))
                                 put("battery_level", telemetry.batteryLevel)
@@ -334,20 +395,38 @@ class LockerPersistentService : Service() {
                                     val responseBody = response.body?.string()
                                     if (!responseBody.isNullOrBlank()) {
                                         val respJson = JSONObject(responseBody)
-                                        val uninstallReq = respJson.optBoolean("uninstall_requested", false)
-                                        if (uninstallReq) {
-                                            Log.w(TAG, "Désinstallation ordonnée confirmée par le serveur !")
-                                            policyManager.uninstallLockERApp()
-                                            stopSelf()
-                                            return@use
+
+                                        // 1. Exécuter d'abord toute file de commandes en attente (y compris PING_GPS, RING_ALARM, SHOW_MESSAGE, SYNC_NOW, UNINSTALL_APP, REVOKE_RIGHTS)
+                                        val pending = respJson.optJSONArray("pending_commands")
+                                        var handledUninstallInQueue = false
+                                        if (pending != null) {
+                                            for (i in 0 until pending.length()) {
+                                                val cmdObj = pending.optJSONObject(i) ?: continue
+                                                if (cmdObj.optString("action") == "UNINSTALL_APP") {
+                                                    handledUninstallInQueue = true
+                                                }
+                                                handleServerCommand(cmdObj)
+                                            }
                                         }
+
+                                        val uninstallReq = respJson.optBoolean("uninstall_requested", false)
+                                        if (uninstallReq && !handledUninstallInQueue) {
+                                            val lastPromptMs = prefs.getLong("last_uninstall_prompt_ms", 0L)
+                                            if (System.currentTimeMillis() - lastPromptMs > 45_000L) {
+                                                Log.w(TAG, "Désinstallation ordonnée confirmée par le serveur (fallback heartbeat) !")
+                                                prefs.edit().putLong("last_uninstall_prompt_ms", System.currentTimeMillis()).apply()
+                                                policyManager.uninstallLockERApp()
+                                            }
+                                        }
+
                                         val rightsRevoked = respJson.optBoolean("rights_revoked", false)
-                                        if (rightsRevoked) {
+                                        val alreadyRevokedLocally = prefs.getBoolean("admin_revocation_allowed", false) &&
+                                            !policyManager.isDeviceOwner() && !policyManager.isAdminActive()
+                                        if (rightsRevoked && !alreadyRevokedLocally) {
                                             Log.w(TAG, "Révocation des droits confirmée par le serveur !")
                                             policyManager.revokeAllRightsAndUnenroll()
-                                            stopSelf()
-                                            return@use
                                         }
+
                                         val isLockedOnServer = respJson.optBoolean("is_locked", false)
                                         val lockReason = respJson.optString("lock_reason", "Échéance journalière dépassée (≥ 3 jours)")
                                         val supportPhone = respJson.optString("support_phone", NetworkConfig.getSupportPhone(applicationContext))
@@ -362,7 +441,7 @@ class LockerPersistentService : Service() {
                                         if (leaseExpires.isNotBlank()) editor.putString("lease_expires_at", leaseExpires)
                                         editor.apply()
 
-                                        if (isLockedOnServer) {
+                                        if (!rightsRevoked && isLockedOnServer) {
                                             if (!isCurrentlyLocked) {
                                                 Log.w(TAG, "VERROUILLAGE CONFIRMÉ PAR LE SERVEUR CLOUD")
                                                 policyManager.lockDevice(reason = lockReason, supportPhone = supportPhone)
@@ -373,7 +452,7 @@ class LockerPersistentService : Service() {
                                                 }
                                                 ensureLockScreenVisible(lockReason)
                                             }
-                                        } else if (isCurrentlyLocked) {
+                                        } else if (isCurrentlyLocked && !isLockedOnServer) {
                                             Log.i(TAG, "DÉVERROUILLAGE CONFIRMÉ PAR LE SERVEUR CLOUD")
                                             policyManager.unlockDevice()
                                         }
@@ -395,7 +474,7 @@ class LockerPersistentService : Service() {
                     Log.d(TAG, "Ping heartbeat HTTP exception: ${e.message}")
                 }
 
-                val interval = if (isWebSocketConnected) 45000L else 15000L
+                val interval = if (isWebSocketConnected) 25000L else 12000L
                 delay(interval)
             }
         }
@@ -425,14 +504,29 @@ class LockerPersistentService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun requestSingleLocationIfNeeded(force: Boolean = false) {
+    private fun requestSingleLocationIfNeeded(force: Boolean = false, uploadImmediately: Boolean = false) {
         val nowMs = System.currentTimeMillis()
         if (!force && nowMs - lastLocationFixAttemptMs < 30_000L) return
         lastLocationFixAttemptMs = nowMs
 
         try {
             val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
-            val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+            val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            if (!hasFine && !hasCoarse) {
+                Log.w(TAG, "Permission localisation non accordée sur l'appareil.")
+                return
+            }
+
+            if (uploadImmediately) {
+                // Envoyer d'abord la dernière position connue disponible sans attendre le verrou satellite complet
+                val fallback = LockerApp.collectTelemetry(applicationContext)
+                if (fallback.latitude != null && fallback.longitude != null) {
+                    LockerApp.postTelemetryUpdate(applicationContext, fallback.latitude, fallback.longitude)
+                }
+            }
+
+            val providers = listOf(LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER)
             for (provider in providers) {
                 if (!try { lm.isProviderEnabled(provider) } catch (_: Exception) { false }) continue
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -440,6 +534,7 @@ class LockerPersistentService : Service() {
                         lm.getCurrentLocation(provider, null, ContextCompat.getMainExecutor(this)) { loc ->
                             if (loc != null) {
                                 freshLocation = Pair(loc.latitude, loc.longitude)
+                                LockerApp.postTelemetryUpdate(applicationContext, loc.latitude, loc.longitude)
                             }
                         }
                     } catch (_: Exception) {
@@ -450,6 +545,7 @@ class LockerPersistentService : Service() {
                         lm.requestSingleUpdate(provider, object : LocationListener {
                             override fun onLocationChanged(location: Location) {
                                 freshLocation = Pair(location.latitude, location.longitude)
+                                LockerApp.postTelemetryUpdate(applicationContext, location.latitude, location.longitude)
                             }
                             @Deprecated("Deprecated in Java")
                             override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
@@ -479,6 +575,10 @@ class LockerPersistentService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        try {
+            startForegroundCompat(buildForegroundNotification())
+        } catch (_: Exception) {
+        }
         if (intent?.action == ACTION_RECONNECT_WS) {
             try {
                 activeWebSocket?.close(1000, "Reconnect requested")
