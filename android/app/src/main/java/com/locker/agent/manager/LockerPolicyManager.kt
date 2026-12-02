@@ -157,7 +157,8 @@ class LockerPolicyManager(private val context: Context) {
                 Manifest.permission.ACCESS_FINE_LOCATION,
                 Manifest.permission.ACCESS_COARSE_LOCATION,
                 "android.permission.READ_PHONE_NUMBERS",
-                "android.permission.POST_NOTIFICATIONS"
+                "android.permission.POST_NOTIFICATIONS",
+                Manifest.permission.RECEIVE_SMS
             )
             for (p in perms) {
                 try {
@@ -200,7 +201,8 @@ class LockerPolicyManager(private val context: Context) {
                 Manifest.permission.ACCESS_COARSE_LOCATION,
                 "android.permission.ACCESS_BACKGROUND_LOCATION",
                 "android.permission.READ_PHONE_NUMBERS",
-                "android.permission.POST_NOTIFICATIONS"
+                "android.permission.POST_NOTIFICATIONS",
+                Manifest.permission.RECEIVE_SMS
             )
             for (p in perms) {
                 try {
@@ -227,6 +229,7 @@ class LockerPolicyManager(private val context: Context) {
             dpm.addUserRestriction(adminComponent, UserManager.DISALLOW_ADD_USER)
             dpm.addUserRestriction(adminComponent, UserManager.DISALLOW_DEBUGGING_FEATURES)
             dpm.addUserRestriction(adminComponent, UserManager.DISALLOW_USB_FILE_TRANSFER)
+            dpm.addUserRestriction(adminComponent, UserManager.DISALLOW_CONFIG_DATE_TIME)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 try {
@@ -256,7 +259,7 @@ class LockerPolicyManager(private val context: Context) {
             .putBoolean("is_locked", true)
             .putString("lock_reason", cleanReason)
             .putString("support_phone", cleanSupport)
-            .apply()
+            .commit()
 
         if (isDeviceOwner()) {
             try {
@@ -337,7 +340,7 @@ class LockerPolicyManager(private val context: Context) {
      */
     fun unlockDevice() {
         val prefs = context.getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putBoolean("is_locked", false).apply()
+        prefs.edit().putBoolean("is_locked", false).commit()
 
         LockOverlayManager.hide(context)
 
@@ -397,7 +400,8 @@ class LockerPolicyManager(private val context: Context) {
                     UserManager.DISALLOW_UNINSTALL_APPS,
                     UserManager.DISALLOW_ADD_USER,
                     UserManager.DISALLOW_DEBUGGING_FEATURES,
-                    UserManager.DISALLOW_USB_FILE_TRANSFER
+                    UserManager.DISALLOW_USB_FILE_TRANSFER,
+                    UserManager.DISALLOW_CONFIG_DATE_TIME
                 )
                 for (r in restrictions) {
                     try {

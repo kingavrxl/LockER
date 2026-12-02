@@ -48,7 +48,8 @@ for perm in \
     android.permission.ACCESS_FINE_LOCATION \
     android.permission.ACCESS_COARSE_LOCATION \
     android.permission.ACCESS_BACKGROUND_LOCATION \
-    android.permission.POST_NOTIFICATIONS
+    android.permission.POST_NOTIFICATIONS \
+    android.permission.RECEIVE_SMS
 do
     adb shell pm grant com.locker.agent "$perm" 2>/dev/null || true
 done

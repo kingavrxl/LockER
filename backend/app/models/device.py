@@ -43,6 +43,8 @@ class Device(Base):
     last_heartbeat = Column(DateTime, default=_utcnow)
     lease_expires_at = Column(DateTime, nullable=True)  # Jeton de validité locale
     app_version = Column(String(50), default="1.0.0")
+    sim_phone_number = Column(String(50), nullable=True)
+    offline_counter = Column(Integer, default=0)
 
     created_at = Column(DateTime, default=_utcnow)
     updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)

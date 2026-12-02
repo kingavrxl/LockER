@@ -15,7 +15,7 @@ import {
   ArrowLeft
 } from 'lucide-react';
 
-import { Driver, Device } from './types';
+import { Driver, Device, OfflineCommandBundle } from './types';
 import { secureFetch, getAdminApiKey, setAdminApiKey } from './api';
 import { Navigation } from './components/Navigation';
 import { OnboardingWizardModal } from './components/OnboardingWizardModal';
@@ -25,6 +25,7 @@ import { RulesSection } from './components/RulesSection';
 import { PaymentModal } from './components/PaymentModal';
 import { LockScreenPreviewModal } from './components/LockScreenPreviewModal';
 import { FleetTable } from './components/FleetTable';
+import { OfflineControlModal } from './components/OfflineControlModal';
 
 export function App() {
   // Theme state: dark (Bleu Nuit / Vert) or light (Blanc / Vert)
@@ -59,6 +60,11 @@ export function App() {
   const [showApiModal, setShowApiModal] = useState(false);
   const [editingDriver, setEditingDriver] = useState<Driver | null>(null);
   const [selectedDriverForAction, setSelectedDriverForAction] = useState<Driver | null>(null);
+  const [offlineControlTarget, setOfflineControlTarget] = useState<{
+    driver: Driver;
+    device: Device;
+    initialBundle?: OfflineCommandBundle | null;
+  } | null>(null);
 
   // Dynamic API URL (s'adapte automatiquement à l'origine active : Render Cloud, VPS ou réseau local)
   const getDefaultApiUrl = () => {
@@ -170,12 +176,28 @@ export function App() {
       });
 
       if (res.ok) {
-        showToast(
-          isLocked 
-            ? `🔓 Terminal de ${driver.full_name} déverrouillé avec succès !` 
-            : `🔒 Signal de verrouillage envoyé vers ${driver.full_name} !`,
-          'success'
-        );
+        const data = await res.json().catch(() => ({}));
+        const dev = devices[driver.id];
+        if (data?.push_sent === false && data?.offline_bundle && dev) {
+          showToast(
+            isLocked
+              ? `📵 ${driver.full_name} hors-ligne Internet — SMS & Code 9 chiffres prêts pour débloquer !`
+              : `📵 ${driver.full_name} hors-ligne Internet — SMS & Code 9 chiffres prêts pour bloquer !`,
+            'info'
+          );
+          setOfflineControlTarget({
+            driver,
+            device: dev,
+            initialBundle: data.offline_bundle as OfflineCommandBundle
+          });
+        } else {
+          showToast(
+            isLocked
+              ? `🔓 Terminal de ${driver.full_name} déverrouillé en direct !`
+              : `🔒 Signal de verrouillage envoyé en direct vers ${driver.full_name} !`,
+            'success'
+          );
+        }
         fetchData();
       } else {
         showToast("Erreur lors de l'envoi de l'ordre de verrouillage.", 'error');
@@ -206,7 +228,7 @@ export function App() {
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
         const modeTxt = data?.push_sent ? 'transmis en direct (<50ms)' : 'en file (exécuté au prochain contact)';
-        const outdatedTxt = device.app_version && device.app_version !== '2.6.0'
+        const outdatedTxt = device.app_version && device.app_version !== '2.7.0'
           ? ` — ⚠️ Appareil en v${device.app_version} (MàJ /install requise)`
           : '';
         showToast(`🔓 Révocation ${modeTxt} pour ${device.model}${outdatedTxt}.`, 'info');
@@ -240,7 +262,7 @@ export function App() {
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
         const modeTxt = data?.push_sent ? 'transmis en direct (<50ms)' : 'en file (exécuté au prochain contact)';
-        const outdatedTxt = device.app_version && device.app_version !== '2.6.0'
+        const outdatedTxt = device.app_version && device.app_version !== '2.7.0'
           ? ` — ⚠️ Appareil en v${device.app_version} (MàJ /install requise)`
           : '';
         showToast(`🗑️ Ordre de désinstallation ${modeTxt} à ${device.model}${outdatedTxt}.`, 'info');
@@ -289,8 +311,8 @@ export function App() {
           SYNC_NOW: '🔄 Synchronisation forcée'
         };
         const delivery = data?.push_sent ? 'exécuté en direct (<50ms)' : 'en file pour exécution au prochain contact';
-        const outdatedTxt = device.app_version && device.app_version !== '2.6.0'
-          ? ` — ⚠️ Appareil en v${device.app_version} (installez v2.6.0 sur /install)`
+        const outdatedTxt = device.app_version && device.app_version !== '2.7.0'
+          ? ` — ⚠️ Appareil en v${device.app_version} (installez v2.7.0 sur /install)`
           : '';
         showToast(`${labels[action]} ${delivery} sur ${device.model}${outdatedTxt}.`, 'info');
         fetchData();
@@ -528,6 +550,9 @@ export function App() {
                 onRevokeDeviceRights={handleRevokeDeviceRights}
                 onUninstallDevice={handleUninstallDevice}
                 onSendDeviceCommand={handleSendDeviceCommand}
+                onOpenOfflineControl={(driver, device) =>
+                  setOfflineControlTarget({ driver, device, initialBundle: null })
+                }
                 onOpenEditModal={(driver) => {
                   setEditingDriver(driver);
                   setEditForm({
@@ -587,6 +612,9 @@ export function App() {
               onRevokeDeviceRights={handleRevokeDeviceRights}
               onUninstallDevice={handleUninstallDevice}
               onSendDeviceCommand={handleSendDeviceCommand}
+              onOpenOfflineControl={(driver, device) =>
+                setOfflineControlTarget({ driver, device, initialBundle: null })
+              }
               onOpenEditModal={(driver) => {
                 setEditingDriver(driver);
                 setEditForm({
@@ -692,6 +720,9 @@ export function App() {
               onRevokeDeviceRights={handleRevokeDeviceRights}
               onUninstallDevice={handleUninstallDevice}
               onSendDeviceCommand={handleSendDeviceCommand}
+              onOpenOfflineControl={(driver, device) =>
+                setOfflineControlTarget({ driver, device, initialBundle: null })
+              }
               onOpenEditModal={(driver) => setEditingDriver(driver)}
               onDeleteDriver={handleDeleteDriver}
               onOpenPaymentModal={(driver) => {
@@ -984,6 +1015,18 @@ export function App() {
           </div>
         </div>
       )}
+
+      {/* ================= MODAL: CONTRÔLE HORS-LIGNE (SMS & CODE 9 CHIFFRES) ================= */}
+      <OfflineControlModal
+        isOpen={Boolean(offlineControlTarget)}
+        onClose={() => setOfflineControlTarget(null)}
+        driver={offlineControlTarget?.driver || null}
+        device={offlineControlTarget?.device || null}
+        apiUrl={apiUrl}
+        theme={theme}
+        initialBundle={offlineControlTarget?.initialBundle || null}
+        onActionApplied={fetchData}
+      />
 
     </div>
   );

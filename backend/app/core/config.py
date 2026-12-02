@@ -27,11 +27,15 @@ class Settings(BaseSettings):
     FEDAPAY_SECRET_KEY: Optional[str] = None
     KKIAPAY_PRIVATE_KEY: Optional[str] = None
 
+    # Passerelle SMS optionnelle pour envoi automatique hors-ligne (HTTP webhook POST)
+    SMS_GATEWAY_WEBHOOK_URL: Optional[str] = None
+    SMS_GATEWAY_AUTH_TOKEN: Optional[str] = None
+
     # Règles métier (Bénin / Journalier)
     DAILY_PAYMENT_AMOUNT_XOF: int = 5000  # 5 000 FCFA / jour
     OVERDUE_DAYS_BEFORE_LOCK: int = 3
     OFFLINE_GRACE_PERIOD_HOURS: int = 72  # 3 jours hors-ligne maximum
-    LATEST_ANDROID_VERSION: str = "2.6.0"
+    LATEST_ANDROID_VERSION: str = "2.7.0"
 
     @property
     def cors_origins_list(self) -> List[str]:

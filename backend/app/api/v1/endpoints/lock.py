@@ -1,3 +1,4 @@
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Body
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -7,6 +8,45 @@ from app.models.driver import Driver, PaymentStatusEnum
 from app.services.lock_service import LockService
 
 router = APIRouter(prefix="", tags=["Lock Operations"])
+
+
+async def _build_action_response(
+    db: AsyncSession,
+    imei: Optional[str],
+    push_sent: bool,
+    action: str,
+    reason: str,
+    base_message: str,
+):
+    if not imei:
+        return {
+            "status": "success",
+            "message": base_message,
+            "push_sent": False,
+            "ws_online": False,
+            "offline_bundle": None,
+        }
+
+    offline_bundle = None
+    if not push_sent:
+        offline_bundle = await LockService.generate_offline_command(
+            db=db,
+            imei=imei,
+            action=action,
+            lease_hours=72,
+            reason=reason,
+            update_state=False,
+            performed_by="ADMIN_OFFLINE_FALLBACK",
+        )
+
+    return {
+        "status": "success",
+        "message": base_message,
+        "imei": imei,
+        "ws_online": push_sent,
+        "push_sent": push_sent,
+        "offline_bundle": offline_bundle,
+    }
 
 
 @router.post("/block/{driver_id}")
@@ -19,9 +59,9 @@ async def block_driver(
     """
     Verrouille manuellement l'appareil d'un conducteur.
     Protégé par clé d'administration X-API-Key.
-    Envoie le signal haute priorité sub-50ms et active le mode Kiosk d'impayé.
+    Envoie le signal haute priorité sub-50ms avec vérification cmd_ack et génère les ordres hors-ligne (SMS + Code) si le téléphone est déconnecté.
     """
-    success = await LockService.lock_driver_device(
+    success, push_sent, imei = await LockService.lock_driver_device_detailed(
         db=db,
         driver_id=driver_id,
         reason=reason,
@@ -29,7 +69,14 @@ async def block_driver(
     )
     if not success:
         raise HTTPException(status_code=404, detail="Conducteur introuvable ou erreur de traitement.")
-    return {"status": "success", "message": f"Appareil du conducteur {driver_id} verrouillé."}
+    return await _build_action_response(
+        db=db,
+        imei=imei,
+        push_sent=push_sent,
+        action="LOCK",
+        reason=reason,
+        base_message=f"Appareil du conducteur {driver_id} verrouillé.",
+    )
 
 
 @router.post("/unblock/{driver_id}")
@@ -42,9 +89,9 @@ async def unblock_driver(
     """
     Déverrouille l'appareil du conducteur.
     Protégé par clé d'administration X-API-Key.
-    Restaure les fonctionnalités normales du smartphone Android.
+    Restaure les fonctionnalités normales du smartphone Android (et génère SMS + Code hors-ligne si déconnecté).
     """
-    success = await LockService.unlock_driver_device(
+    success, push_sent, imei = await LockService.unlock_driver_device_detailed(
         db=db,
         driver_id=driver_id,
         reason=reason,
@@ -52,7 +99,14 @@ async def unblock_driver(
     )
     if not success:
         raise HTTPException(status_code=404, detail="Conducteur introuvable ou erreur de traitement.")
-    return {"status": "success", "message": f"Appareil du conducteur {driver_id} déverrouillé."}
+    return await _build_action_response(
+        db=db,
+        imei=imei,
+        push_sent=push_sent,
+        action="UNLOCK",
+        reason=reason,
+        base_message=f"Appareil du conducteur {driver_id} déverrouillé.",
+    )
 
 
 @router.post("/lock/enforce-overdue")

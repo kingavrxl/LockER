@@ -18,6 +18,7 @@ from app.models.payment import Payment
 from app.models.audit_log import AuditLog
 from app.models.payment_schedule import PaymentScheduleRule
 from app.schemas.device import DeviceRegisterRequest, DeviceHeartbeatRequest, DeviceOut
+from app.services.cloud_push_hub import CloudPushHub
 from app.services.lock_service import LockService
 from app.core.config import settings
 
@@ -165,6 +166,14 @@ class DeviceCommandRequest(BaseModel):
     title: Optional[str] = None
 
 
+class OfflineCommandRequest(BaseModel):
+    action: str  # LOCK | UNLOCK | UNLOCK_24H | UNLOCK_72H | UNLOCK_7D | UNLOCK_30D | SET_LEASE | PING_GPS | RING_ALARM | REVOKE_RIGHTS
+    lease_hours: int = 72
+    target_phone: Optional[str] = None
+    reason: Optional[str] = None
+    send_via_gateway: bool = False
+
+
 class DeviceTelemetryUpdate(BaseModel):
     latitude: float
     longitude: float
@@ -253,8 +262,58 @@ def _apply_device_updates(
         device.wifi_ssid = payload.wifi_ssid
     if payload.battery_level is not None:
         device.battery_level = payload.battery_level
+    if payload.phone_number and payload.phone_number.strip():
+        device.sim_phone_number = payload.phone_number.strip()[:50]
+    if payload.offline_code_counter is not None:
+        device.offline_counter = max(int(device.offline_counter or 0), int(payload.offline_code_counter))
     if not device.lease_expires_at:
         device.lease_expires_at = default_lease
+
+
+async def _sync_device_lease_and_remaining(
+    db: AsyncSession,
+    device: Device,
+    now: datetime,
+) -> int:
+    """
+    Rafraîchit le bail hors-ligne selon l'état du conducteur et retourne
+    la durée restante en secondes (pour protection anti-triche horloge côté Android).
+    """
+    if device.rights_revoked or device.is_locked:
+        return 0
+
+    driver: Optional[Driver] = None
+    if device.driver_id:
+        drv_res = await db.execute(select(Driver).where(Driver.id == device.driver_id))
+        driver = drv_res.scalars().first()
+
+    default_delta = timedelta(hours=settings.OFFLINE_GRACE_PERIOD_HOURS)
+    if driver and driver.current_status == PaymentStatusEnum.LOCKED:
+        device.lease_expires_at = now
+        return 0
+    if driver and driver.current_status in {PaymentStatusEnum.OVERDUE_1, PaymentStatusEnum.OVERDUE_2}:
+        remaining_days = max(1, settings.OVERDUE_DAYS_BEFORE_LOCK - int(driver.consecutive_overdue_days or 0))
+        cap = now + timedelta(hours=remaining_days * 24)
+        if not device.lease_expires_at or device.lease_expires_at > cap:
+            device.lease_expires_at = cap
+    else:
+        # Si le bail courant est normal (>25h restantes) ou absent/expiré alors que UP_TO_DATE,
+        # entretenir la fenêtre glissante de 72h sans écraser un bail court explicite (ex: 1h ou 24h).
+        if (
+            device.lease_expires_at is None
+            or device.lease_expires_at <= now
+            or device.lease_expires_at > now + timedelta(hours=25)
+        ):
+            device.lease_expires_at = now + default_delta
+
+    remaining_sec = int(max(0, (device.lease_expires_at - now).total_seconds()))
+    return remaining_sec
+
+
+def _serialize_device_out(device: Device) -> DeviceOut:
+    out = DeviceOut.model_validate(device)
+    out.ws_online = CloudPushHub.is_device_online(device.imei)
+    return out
 
 
 @router.post("/register", response_model=DeviceOut)
@@ -322,9 +381,10 @@ async def register_device(
         _apply_device_updates(device, payload, resolved_ip, now, default_lease, reset_revocation=should_reset)
         if should_reset:
             await LockService.clear_pending_actions(db, device.imei, ["REVOKE_RIGHTS", "UNINSTALL_APP"])
+        await _sync_device_lease_and_remaining(db, device, now)
         await db.commit()
         await db.refresh(device)
-        return device
+        return _serialize_device_out(device)
 
     # Nouveau terminal enrôlé : création du conducteur et attribution d'un auth_token (tolérant aux accès concurrents)
     try:
@@ -332,7 +392,7 @@ async def register_device(
             db,
             clean_imei,
             driver_name=payload.driver_name,
-            driver_phone=payload.driver_phone,
+            driver_phone=payload.driver_phone or payload.phone_number,
             vehicle_plate=payload.vehicle_plate,
         )
         unique_sn = await _resolve_unique_serial(db, payload.serial_number or payload.android_id, clean_imei)
@@ -342,13 +402,15 @@ async def register_device(
             serial_number=unique_sn,
             model=payload.model or "Smartphone Android",
             auth_token=secrets.token_hex(32),
-            app_version=payload.app_version or "2.3.0",
+            app_version=payload.app_version or "2.7.0",
             device_mode=payload.device_mode or "STANDARD",
             permissions_granted=bool(payload.permissions_granted),
             rights_revoked=False,
             is_locked=False,
             last_heartbeat=now,
             lease_expires_at=default_lease,
+            sim_phone_number=payload.phone_number.strip()[:50] if payload.phone_number and payload.phone_number.strip() else None,
+            offline_counter=max(0, int(payload.offline_code_counter or 0)),
             latitude=payload.latitude,
             longitude=payload.longitude,
             ip_address=resolved_ip,
@@ -360,16 +422,17 @@ async def register_device(
         db.add(device)
         await db.commit()
         await db.refresh(device)
-        return device
+        return _serialize_device_out(device)
     except IntegrityError:
         await db.rollback()
         existing = await resolve_target_device(db, clean_imei, payload.android_id, payload.serial_number)
         if not existing:
             raise HTTPException(status_code=409, detail="Conflit d'enregistrement matériel. Veuillez réessayer.")
         _apply_device_updates(existing, payload, resolved_ip, now, default_lease)
+        await _sync_device_lease_and_remaining(db, existing, now)
         await db.commit()
         await db.refresh(existing)
-        return existing
+        return _serialize_device_out(existing)
 
 
 @router.post("/heartbeat")
@@ -417,8 +480,13 @@ async def device_heartbeat(
         device.network_operator = payload.network_operator
     if payload.wifi_ssid:
         device.wifi_ssid = payload.wifi_ssid
+    if payload.phone_number and payload.phone_number.strip():
+        device.sim_phone_number = payload.phone_number.strip()[:50]
+    if payload.offline_code_counter is not None:
+        device.offline_counter = max(int(device.offline_counter or 0), int(payload.offline_code_counter))
 
     pending_commands = await LockService.consume_pending_commands(db, device.imei)
+    lease_remaining_seconds = await _sync_device_lease_and_remaining(db, device, now)
     await db.commit()
     return {
         "status": "ok",
@@ -427,7 +495,9 @@ async def device_heartbeat(
         "uninstall_requested": bool(device.uninstall_requested),
         "lock_reason": device.lock_reason or "Échéance journalière dépassée (≥ 3 jours)",
         "support_phone": settings.SUPPORT_PHONE_NUMBER,
-        "lease_expires_at": _format_utc_iso(device.lease_expires_at),
+        "lease_expires_at": _format_utc_iso(device.lease_expires_at) if device.lease_expires_at else None,
+        "lease_remaining_seconds": lease_remaining_seconds,
+        "offline_counter": int(device.offline_counter or 0),
         "latitude": device.latitude,
         "longitude": device.longitude,
         "imei": device.imei,
@@ -574,7 +644,7 @@ async def list_devices(
     Protégé par clé d'administration.
     """
     res = await db.execute(select(Device).order_by(Device.id.desc()))
-    return res.scalars().all()
+    return [_serialize_device_out(dev) for dev in res.scalars().all()]
 
 
 @router.delete("/purge-all")
@@ -672,6 +742,37 @@ async def send_device_command(
     return result
 
 
+@router.post("/{imei}/offline-command")
+async def create_offline_device_command(
+    imei: str,
+    payload: OfflineCommandRequest,
+    db: AsyncSession = Depends(get_db),
+    admin_token: str = Depends(verify_admin_api_key)
+):
+    """
+    Génère les ordres hors-ligne pour contrôler un téléphone sans Internet :
+    - SMS signé HMAC-SHA256 (réseau GSM sans données mobiles)
+    - Code cryptographique à 9 chiffres (zéro Internet & zéro SMS)
+    """
+    try:
+        result = await LockService.generate_offline_command(
+            db=db,
+            imei=imei,
+            action=payload.action,
+            lease_hours=payload.lease_hours,
+            target_phone=payload.target_phone,
+            reason=payload.reason,
+            send_via_gateway=payload.send_via_gateway,
+            update_state=True,
+            performed_by="ADMIN",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not result:
+        raise HTTPException(status_code=404, detail="Appareil introuvable.")
+    return result
+
+
 @router.get("/{imei}", response_model=DeviceOut)
 async def get_device_by_imei(
     imei: str,
@@ -686,4 +787,4 @@ async def get_device_by_imei(
     device = res.scalars().first()
     if not device:
         raise HTTPException(status_code=404, detail="Appareil introuvable.")
-    return device
+    return _serialize_device_out(device)

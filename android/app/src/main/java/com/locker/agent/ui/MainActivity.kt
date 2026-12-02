@@ -39,6 +39,7 @@ import com.locker.agent.manager.LockerPolicyManager
 import com.locker.agent.receiver.LockerDeviceAdminReceiver
 import com.locker.agent.service.LockerPersistentService
 import com.locker.agent.util.NetworkConfig
+import com.locker.agent.util.OfflineCrypto
 
 class MainActivity : AppCompatActivity() {
 
@@ -51,10 +52,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvAdminStatus: TextView
     private lateinit var tvOverlayStatus: TextView
     private lateinit var tvBatteryStatus: TextView
+    private lateinit var tvOfflineStatus: TextView
     private lateinit var tvGpsCoords: TextView
     private lateinit var btnChangeServer: Button
     private lateinit var btnGrantAllAuto: Button
     private lateinit var btnSyncNow: Button
+    private lateinit var btnOfflineCode: Button
+    private lateinit var btnRequestSms: Button
     private lateinit var btnUninstallApp: Button
     private lateinit var btnRequestAdmin: Button
     private lateinit var btnRequestOverlay: Button
@@ -121,6 +125,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val smsPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        refreshReadinessChecklist()
+        if (granted) {
+            Toast.makeText(this, "✓ Contrôle hors-ligne par SMS activé !", Toast.LENGTH_SHORT).show()
+        } else if (!shouldShowRequestPermissionRationale(Manifest.permission.RECEIVE_SMS)) {
+            showSmsRestrictedSettingsDialog()
+        }
+    }
+
     private val settingsStepLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
@@ -175,10 +190,16 @@ class MainActivity : AppCompatActivity() {
         // Demander automatiquement toutes les autorisations lors de l'installation / import initial
         val revokedByAdmin = prefs.getBoolean("admin_revocation_allowed", false)
         val initialFlowDone = prefs.getBoolean("initial_permissions_prompted", false)
+        val hasTelephony = packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
+        val hasSmsPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
         if (!revokedByAdmin && !LockerApp.areAllPermissionsGranted(this) && !initialFlowDone) {
             prefs.edit().putBoolean("initial_permissions_prompted", true).apply()
             startGuidedPermissionFlow()
         } else {
+            if (!revokedByAdmin && hasTelephony && !hasSmsPerm && !prefs.getBoolean("sms_prompted_v27", false)) {
+                prefs.edit().putBoolean("sms_prompted_v27", true).apply()
+                smsPermLauncher.launch(Manifest.permission.RECEIVE_SMS)
+            }
             syncWithCloud(reconnectWs = true, reEnroll = !revokedByAdmin)
             LockerPersistentService.start(this)
         }
@@ -205,6 +226,26 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("is_locked", false) && OfflineCrypto.isLocalLeaseExpired(this)) {
+            policyManager.lockDevice(
+                reason = "Bail hors-ligne expiré — Reconnexion Internet ou code hors-ligne requis",
+                supportPhone = NetworkConfig.getSupportPhone(this)
+            )
+            finish()
+            return
+        }
+        if (prefs.getBoolean("is_locked", false)) {
+            val lockIntent = Intent(this, LockScreenActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra("EXTRA_REASON", prefs.getString("lock_reason", "Échéance dépassée"))
+                putExtra("EXTRA_SUPPORT_PHONE", NetworkConfig.getSupportPhone(this@MainActivity))
+            }
+            startActivity(lockIntent)
+            finish()
+            return
+        }
+
         val filter = IntentFilter().apply {
             addAction(LockerPersistentService.ACTION_STATUS_UPDATED)
             addAction("com.locker.agent.ACTION_RIGHTS_REVOKED")
@@ -256,10 +297,13 @@ class MainActivity : AppCompatActivity() {
         tvAdminStatus = findViewById(R.id.tvAdminStatus)
         tvOverlayStatus = findViewById(R.id.tvOverlayStatus)
         tvBatteryStatus = findViewById(R.id.tvBatteryStatus)
+        tvOfflineStatus = findViewById(R.id.tvOfflineStatus)
         tvGpsCoords = findViewById(R.id.tvGpsCoords)
         btnChangeServer = findViewById(R.id.btnChangeServer)
         btnGrantAllAuto = findViewById(R.id.btnGrantAllAuto)
         btnSyncNow = findViewById(R.id.btnSyncNow)
+        btnOfflineCode = findViewById(R.id.btnOfflineCode)
+        btnRequestSms = findViewById(R.id.btnRequestSms)
         btnUninstallApp = findViewById(R.id.btnUninstallApp)
         btnRequestAdmin = findViewById(R.id.btnRequestAdmin)
         btnRequestOverlay = findViewById(R.id.btnRequestOverlay)
@@ -295,6 +339,12 @@ class MainActivity : AppCompatActivity() {
                 syncWithCloud(reconnectWs = true, reEnroll = true)
             }
             Toast.makeText(this, "Importation & synchronisation lancées...", Toast.LENGTH_SHORT).show()
+        }
+
+        btnOfflineCode.setOnClickListener { showOfflineCodeDialog() }
+
+        btnRequestSms.setOnClickListener {
+            smsPermLauncher.launch(Manifest.permission.RECEIVE_SMS)
         }
 
         btnUninstallApp.setOnClickListener {
@@ -513,6 +563,79 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showSmsRestrictedSettingsDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("Activer le contrôle SMS hors-ligne")
+            .setMessage(
+                "Pour bloquer et débloquer ce téléphone par SMS sans Internet :\n\n" +
+                    "1. Appuyez sur « Ouvrir Paramètres ».\n" +
+                    "2. Sur Android 13–16 : appuyez sur ⋮ en haut à droite → « Autoriser les paramètres restreints » (si affiché).\n" +
+                    "3. Allez dans Autorisations → SMS → Autoriser."
+            )
+            .setPositiveButton("Ouvrir Paramètres") { _, _ ->
+                try {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                } catch (_: Exception) {
+                }
+            }
+            .setNegativeButton("Fermer", null)
+            .show()
+    }
+
+    private fun showOfflineCodeDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 8)
+        }
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            hint = "Code à 9 chiffres (ex: 482917305)"
+        }
+        container.addView(input)
+
+        AlertDialog.Builder(this)
+            .setTitle("Code de Contrôle Hors-Ligne")
+            .setMessage("Entrez un code à 9 chiffres généré depuis le Dashboard LockER (Bloquer ou Débloquer sans Internet).")
+            .setView(container)
+            .setPositiveButton("Valider") { _, _ ->
+                when (val outcome = OfflineCrypto.verifyAndConsumeOfflineCode(this, input.text.toString())) {
+                    is OfflineCrypto.OfflineCodeOutcome.Success -> {
+                        if (outcome.match.isUnlock) {
+                            policyManager.unlockDevice()
+                            Toast.makeText(
+                                this,
+                                "✓ Bail hors-ligne prolongé (+${outcome.match.leaseHours}h) !",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            policyManager.lockDevice(
+                                reason = "Verrouillage hors-ligne par code administrateur",
+                                supportPhone = NetworkConfig.getSupportPhone(this)
+                            )
+                            finish()
+                        }
+                        refreshReadinessChecklist()
+                    }
+                    is OfflineCrypto.OfflineCodeOutcome.Cooldown -> {
+                        Toast.makeText(this, "Trop d'essais. Réessayez dans ${outcome.remainingSeconds}s.", Toast.LENGTH_LONG).show()
+                    }
+                    is OfflineCrypto.OfflineCodeOutcome.NoAuthToken -> {
+                        Toast.makeText(this, "Synchronisez d'abord une fois le téléphone en ligne.", Toast.LENGTH_LONG).show()
+                    }
+                    is OfflineCrypto.OfflineCodeOutcome.Invalid -> {
+                        Toast.makeText(this, "Code hors-ligne incorrect ou déjà utilisé.", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            .setNegativeButton("Annuler", null)
+            .show()
+    }
+
     private fun getMissingRuntimePermissions(): List<String> {
         val needed = mutableListOf<String>()
         val candidates = mutableListOf(
@@ -521,6 +644,9 @@ class MainActivity : AppCompatActivity() {
             Manifest.permission.ACCESS_FINE_LOCATION,
             Manifest.permission.ACCESS_COARSE_LOCATION
         )
+        if (packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) {
+            candidates.add(Manifest.permission.RECEIVE_SMS)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             candidates.add(Manifest.permission.READ_PHONE_NUMBERS)
         }
@@ -576,6 +702,7 @@ class MainActivity : AppCompatActivity() {
             btnRequestOverlay.visibility = View.GONE
             btnRequestPermissions.visibility = View.GONE
             btnRequestBattery.visibility = View.GONE
+            btnRequestSms.visibility = View.GONE
             return
         }
 
@@ -619,6 +746,23 @@ class MainActivity : AppCompatActivity() {
 
         val allGranted = LockerApp.areAllPermissionsGranted(this)
         btnGrantAllAuto.visibility = if (allGranted) View.GONE else View.VISIBLE
+
+        val hasTelephony = packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY)
+        val hasSms = !hasTelephony ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
+        btnRequestSms.visibility = if (hasTelephony && !hasSms) View.VISIBLE else View.GONE
+        val hasToken = !prefs.getString("device_auth_token", "").isNullOrBlank()
+        val leaseSummary = OfflineCrypto.getLeaseRemainingSummary(this)
+        if (hasToken && hasSms) {
+            tvOfflineStatus.text = "● Hors-Ligne (SMS + Code) : ✓ Actif ($leaseSummary)"
+            tvOfflineStatus.setTextColor(Color.parseColor("#10B981"))
+        } else if (hasToken) {
+            tvOfflineStatus.text = "● Hors-Ligne (Code 9 chiffres) : ✓ Actif | SMS : ⚠ Non autorisé ($leaseSummary)"
+            tvOfflineStatus.setTextColor(Color.parseColor("#F59E0B"))
+        } else {
+            tvOfflineStatus.text = "● Hors-Ligne : En attente 1ère synchro en ligne"
+            tvOfflineStatus.setTextColor(Color.parseColor("#94A3B8"))
+        }
     }
 
     @SuppressLint("MissingPermission")

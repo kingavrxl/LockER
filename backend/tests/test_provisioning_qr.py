@@ -283,14 +283,14 @@ class ProvisioningQRTests(unittest.IsolatedAsyncioTestCase):
                 hb_after_uninst = await ac.post("/api/v1/devices/heartbeat", json={
                     "imei": d1["imei"],
                     "device_token": d1["auth_token"],
-                    "app_version": "2.6.0",
+                    "app_version": "2.7.0",
                 })
                 self.assertEqual(hb_after_uninst.status_code, 200)
                 hb_json = hb_after_uninst.json()
                 self.assertTrue(hb_json["uninstall_requested"])
                 self.assertTrue(hb_json["rights_revoked"])
                 self.assertFalse(hb_json["is_locked"])
-                self.assertEqual(hb_json["latest_app_version"], "2.6.0")
+                self.assertEqual(hb_json["latest_app_version"], "2.7.0")
                 pending_actions = [c["action"] for c in hb_json["pending_commands"]]
                 self.assertEqual(
                     pending_actions,
@@ -309,7 +309,7 @@ class ProvisioningQRTests(unittest.IsolatedAsyncioTestCase):
                 re_enroll_res = await ac.post("/api/v1/devices/register", json={
                     "imei": d1["imei"],
                     "device_token": d1["auth_token"],
-                    "app_version": "2.6.0",
+                    "app_version": "2.7.0",
                     "permissions_granted": True,
                     "re_enroll": True,
                 })

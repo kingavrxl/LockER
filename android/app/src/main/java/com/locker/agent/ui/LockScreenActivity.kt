@@ -22,6 +22,7 @@ import com.locker.agent.R
 import com.locker.agent.manager.LockOverlayManager
 import com.locker.agent.manager.LockerPolicyManager
 import com.locker.agent.util.NetworkConfig
+import com.locker.agent.util.OfflineCrypto
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -199,6 +200,20 @@ class LockScreenActivity : Activity() {
             openExternalDialer(Uri.parse("tel:112"))
         }
 
+        OfflineUnlockPanelHelper.bind(
+            rootView = findViewById(android.R.id.content),
+            context = this,
+            onUnlocked = { match ->
+                Toast.makeText(
+                    this@LockScreenActivity,
+                    "✓ Déblocage hors-ligne validé (+${match.leaseHours}h) !",
+                    Toast.LENGTH_LONG
+                ).show()
+                LockerPolicyManager(this@LockScreenActivity).unlockDevice()
+                performUnlock()
+            }
+        )
+
         btnRefreshStatus.setOnClickListener {
             Toast.makeText(this, "Vérification auprès du serveur central...", Toast.LENGTH_SHORT).show()
             Thread {
@@ -223,6 +238,15 @@ class LockScreenActivity : Activity() {
                             val respBody = response.body?.string() ?: ""
                             val respJson = JSONObject(respBody)
                             val isLocked = respJson.optBoolean("is_locked", true)
+                            val leaseExp = respJson.optString("lease_expires_at", "")
+                            val leaseRem = if (respJson.has("lease_remaining_seconds")) respJson.optLong("lease_remaining_seconds", -1L) else -1L
+                            if (!isLocked) {
+                                OfflineCrypto.syncLeaseFromServer(
+                                    this@LockScreenActivity,
+                                    leaseExp.ifBlank { null },
+                                    if (leaseRem >= 0L) leaseRem else null
+                                )
+                            }
                             runOnUiThread {
                                 if (!isLocked) {
                                     Toast.makeText(this@LockScreenActivity, "Déverrouillage validé par le serveur !", Toast.LENGTH_LONG).show()

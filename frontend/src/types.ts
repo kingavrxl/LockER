@@ -35,7 +35,33 @@ export interface Device {
   permissions_granted?: boolean;
   rights_revoked?: boolean;
   uninstall_requested?: boolean;
+  sim_phone_number?: string;
+  offline_counter?: number;
+  ws_online?: boolean;
   created_at?: string;
+}
+
+export interface OfflineCommandBundle {
+  status: string;
+  imei: string;
+  driver_id?: number;
+  driver_name?: string;
+  phone_number: string;
+  action: string;
+  sms_action: string;
+  counter: number;
+  lease_hours: number;
+  lease_expires_at?: string | null;
+  is_locked: boolean;
+  ws_online: boolean;
+  push_sent: boolean;
+  sms_body: string;
+  sms_uri: string;
+  offline_code?: string | null;
+  offline_code_action?: string | null;
+  gateway_configured?: boolean;
+  gateway_sent?: boolean;
+  gateway_status?: string;
 }
 
 export interface SecurityAlert {

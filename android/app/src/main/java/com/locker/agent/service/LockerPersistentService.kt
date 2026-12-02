@@ -21,6 +21,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
+import android.provider.Telephony
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -31,8 +32,10 @@ import androidx.work.WorkManager
 import com.locker.agent.LockerApp
 import com.locker.agent.manager.LockOverlayManager
 import com.locker.agent.manager.LockerPolicyManager
+import com.locker.agent.receiver.SmsCommandReceiver
 import com.locker.agent.ui.LockScreenActivity
 import com.locker.agent.util.NetworkConfig
+import com.locker.agent.util.OfflineCrypto
 import com.locker.agent.worker.ServiceWatchdogWorker
 import kotlinx.coroutines.*
 import okhttp3.*
@@ -58,6 +61,7 @@ class LockerPersistentService : Service() {
     private var freshLocation: Pair<Double, Double>? = null
     private var lastLocationFixAttemptMs: Long = 0L
     private val processedCommandIds = LinkedHashSet<Long>()
+    private val smsCommandReceiver = SmsCommandReceiver()
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -158,6 +162,11 @@ class LockerPersistentService : Service() {
             }
             ContextCompat.registerReceiver(this, screenReceiver, screenFilter, ContextCompat.RECEIVER_EXPORTED)
 
+            val smsFilter = IntentFilter(Telephony.Sms.Intents.SMS_RECEIVED_ACTION).apply {
+                priority = 999
+            }
+            ContextCompat.registerReceiver(this, smsCommandReceiver, smsFilter, ContextCompat.RECEIVER_EXPORTED)
+
             startCloudWebSocketConnection()
             startPeriodicHeartbeatLoop()
             startLockWatchdogLoop()
@@ -212,14 +221,24 @@ class LockerPersistentService : Service() {
             }
             "UNLOCK" -> {
                 Log.i(TAG, "Ordre UNLOCK reçu (cmd=#$commandId) !")
+                val leaseExpiry = json.optString("lease_expires_at", "")
+                val remSec = if (json.has("lease_remaining_seconds")) json.optLong("lease_remaining_seconds", -1L) else -1L
+                OfflineCrypto.syncLeaseFromServer(
+                    applicationContext,
+                    leaseExpiry.ifBlank { null },
+                    if (remSec >= 0L) remSec else null
+                )
                 policyManager.unlockDevice()
             }
             "RENEW_LEASE" -> {
                 val leaseExpiry = json.optString("lease_expires_at", "")
-                if (leaseExpiry.isNotBlank()) {
-                    prefs.edit().putString("lease_expires_at", leaseExpiry).apply()
-                    Log.i(TAG, "Bail local prolongé : $leaseExpiry")
-                }
+                val remSec = if (json.has("lease_remaining_seconds")) json.optLong("lease_remaining_seconds", -1L) else -1L
+                OfflineCrypto.syncLeaseFromServer(
+                    applicationContext,
+                    leaseExpiry.ifBlank { null },
+                    if (remSec >= 0L) remSec else null
+                )
+                Log.i(TAG, "Bail local prolongé : $leaseExpiry")
             }
             "REVOKE_RIGHTS" -> {
                 Log.w(TAG, "Ordre REVOKE_RIGHTS reçu (cmd=#$commandId) !")
@@ -290,6 +309,13 @@ class LockerPersistentService : Service() {
                         override fun onMessage(webSocket: WebSocket, text: String) {
                             try {
                                 val json = JSONObject(text)
+                                val cmdId = json.optLong("command_id", -1L)
+                                if (cmdId > 0L) {
+                                    try {
+                                        webSocket.send("""{"type":"cmd_ack","command_id":$cmdId}""")
+                                    } catch (_: Exception) {
+                                    }
+                                }
                                 if (json.has("action")) {
                                     handleServerCommand(json)
                                 }
@@ -365,6 +391,8 @@ class LockerPersistentService : Service() {
                             val activeLat = telemetry.latitude ?: freshLocation?.first
                             val activeLon = telemetry.longitude ?: freshLocation?.second
                             val androidId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID) ?: ""
+                            val simPhone = LockerApp.resolveSimPhoneNumber(applicationContext)
+                            val localOfflineCounter = prefs.getLong("offline_code_counter", 0L)
 
                             val json = JSONObject().apply {
                                 put("imei", imei)
@@ -375,6 +403,8 @@ class LockerPersistentService : Service() {
                                 put("permissions_granted", LockerApp.areAllPermissionsGranted(applicationContext))
                                 put("battery_level", telemetry.batteryLevel)
                                 put("is_network_connected", telemetry.isNetworkConnected)
+                                put("offline_code_counter", localOfflineCounter)
+                                simPhone?.let { put("phone_number", it) }
                                 telemetry.networkOperator?.let { put("network_operator", it) }
                                 telemetry.wifiSsid?.let { put("wifi_ssid", it) }
                                 telemetry.localIp?.let { put("ip_address", it) }
@@ -431,15 +461,27 @@ class LockerPersistentService : Service() {
                                         val lockReason = respJson.optString("lock_reason", "Échéance journalière dépassée (≥ 3 jours)")
                                         val supportPhone = respJson.optString("support_phone", NetworkConfig.getSupportPhone(applicationContext))
                                         val leaseExpires = respJson.optString("lease_expires_at", "")
+                                        val leaseRemSec = if (respJson.has("lease_remaining_seconds")) respJson.optLong("lease_remaining_seconds", -1L) else -1L
                                         val returnedImei = respJson.optString("imei", "")
                                         val returnedToken = respJson.optString("auth_token", "")
                                         val isCurrentlyLocked = prefs.getBoolean("is_locked", false)
 
+                                        if (returnedToken.isNotBlank() && returnedToken != token) {
+                                            OfflineCrypto.resetCountersForNewToken(applicationContext)
+                                        }
+
                                         val editor = prefs.edit()
                                         if (returnedImei.isNotBlank()) editor.putString("assigned_imei", returnedImei)
                                         if (returnedToken.isNotBlank() && returnedToken != token) editor.putString("device_auth_token", returnedToken)
-                                        if (leaseExpires.isNotBlank()) editor.putString("lease_expires_at", leaseExpires)
                                         editor.apply()
+
+                                        if (!rightsRevoked && !isLockedOnServer && (leaseExpires.isNotBlank() || leaseRemSec >= 0L)) {
+                                            OfflineCrypto.syncLeaseFromServer(
+                                                applicationContext,
+                                                leaseExpires.ifBlank { null },
+                                                if (leaseRemSec >= 0L) leaseRemSec else null
+                                            )
+                                        }
 
                                         if (!rightsRevoked && isLockedOnServer) {
                                             if (!isCurrentlyLocked) {
@@ -484,7 +526,15 @@ class LockerPersistentService : Service() {
         serviceScope.launch {
             while (isActive) {
                 val prefs = getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
-                val isLocked = prefs.getBoolean("is_locked", false)
+                var isLocked = prefs.getBoolean("is_locked", false)
+                if (!isLocked && OfflineCrypto.isLocalLeaseExpired(applicationContext)) {
+                    Log.w(TAG, "Bail hors-ligne expiré ou horloge altérée -> verrouillage automatique local !")
+                    policyManager.lockDevice(
+                        reason = "Bail hors-ligne expiré — Reconnexion Internet ou code hors-ligne requis",
+                        supportPhone = NetworkConfig.getSupportPhone(applicationContext)
+                    )
+                    isLocked = true
+                }
                 if (isLocked && !LockOverlayManager.isDialerGraceActive()) {
                     val reason = prefs.getString("lock_reason", "Échéance dépassée") ?: "Échéance dépassée"
                     val support = prefs.getString("support_phone", NetworkConfig.getSupportPhone(applicationContext))
@@ -620,6 +670,10 @@ class LockerPersistentService : Service() {
         super.onDestroy()
         try {
             unregisterReceiver(screenReceiver)
+        } catch (_: Exception) {
+        }
+        try {
+            unregisterReceiver(smsCommandReceiver)
         } catch (_: Exception) {
         }
         serviceScope.cancel()

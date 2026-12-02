@@ -23,6 +23,8 @@ class DeviceRegisterRequest(BaseModel):
     network_operator: Optional[str] = None
     wifi_ssid: Optional[str] = None
     battery_level: Optional[int] = None
+    phone_number: Optional[str] = None
+    offline_code_counter: Optional[int] = None
 
 
 class DeviceHeartbeatRequest(BaseModel):
@@ -40,6 +42,8 @@ class DeviceHeartbeatRequest(BaseModel):
     ip_address: Optional[str] = None
     network_operator: Optional[str] = None
     wifi_ssid: Optional[str] = None
+    phone_number: Optional[str] = None
+    offline_code_counter: Optional[int] = None
 
 
 class DeviceOut(BaseModel):
@@ -62,6 +66,9 @@ class DeviceOut(BaseModel):
     permissions_granted: Optional[bool] = False
     rights_revoked: Optional[bool] = False
     uninstall_requested: Optional[bool] = False
+    sim_phone_number: Optional[str] = None
+    offline_counter: Optional[int] = 0
+    ws_online: Optional[bool] = False
     last_heartbeat: Optional[datetime] = None
     lease_expires_at: Optional[datetime] = None
     created_at: Optional[datetime] = None

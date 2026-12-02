@@ -8,6 +8,7 @@ import com.locker.agent.LockerApp
 import com.locker.agent.manager.LockerPolicyManager
 import com.locker.agent.service.LockerPersistentService
 import com.locker.agent.util.NetworkConfig
+import com.locker.agent.util.OfflineCrypto
 
 class BootReceiver : BroadcastReceiver() {
 
@@ -18,11 +19,16 @@ class BootReceiver : BroadcastReceiver() {
         LockerApp.scheduleBackgroundWorkers(context)
         LockerPersistentService.start(context)
 
-        // Si le téléphone était verrouillé avant l'extinction ou mise à jour, le reverrouiller immédiatement
+        // Si le téléphone était verrouillé ou si le bail hors-ligne est expiré, verrouiller immédiatement
         val prefs = context.getSharedPreferences("locker_prefs", Context.MODE_PRIVATE)
         val isLocked = prefs.getBoolean("is_locked", false)
-        if (isLocked) {
-            val reason = prefs.getString("lock_reason", "Échéance journalière dépassée") ?: "Échéance journalière dépassée"
+        val leaseExpired = !isLocked && OfflineCrypto.isLocalLeaseExpired(context)
+        if (isLocked || leaseExpired) {
+            val reason = if (isLocked) {
+                prefs.getString("lock_reason", "Échéance journalière dépassée") ?: "Échéance journalière dépassée"
+            } else {
+                "Bail hors-ligne expiré — Reconnexion Internet ou code hors-ligne requis"
+            }
             val supportPhone = prefs.getString("support_phone", NetworkConfig.getSupportPhone(context))
                 ?: NetworkConfig.getSupportPhone(context)
             LockerPolicyManager(context).lockDevice(reason, supportPhone)

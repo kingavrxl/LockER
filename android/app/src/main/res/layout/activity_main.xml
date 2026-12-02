@@ -174,6 +174,15 @@
                 android:layout_marginTop="4dp" />
 
             <TextView
+                android:id="@+id/tvOfflineStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="● Mode Hors-Ligne : Vérification..."
+                android:textColor="#CBD5E1"
+                android:textSize="12sp"
+                android:layout_marginTop="4dp" />
+
+            <TextView
                 android:id="@+id/tvGpsCoords"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
@@ -206,6 +215,27 @@
             android:textStyle="bold"
             android:backgroundTint="#10B981"
             android:layout_marginTop="10dp" />
+
+        <Button
+            android:id="@+id/btnOfflineCode"
+            android:layout_width="match_parent"
+            android:layout_height="46dp"
+            android:text="🔑 SAISIR UN CODE HORS-LIGNE (9 CHIFFRES)"
+            android:textColor="#FFFFFF"
+            android:textStyle="bold"
+            android:backgroundTint="#1E293B"
+            android:layout_marginTop="10dp" />
+
+        <Button
+            android:id="@+id/btnRequestSms"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:text="📩 ACTIVER SMS HORS-LIGNE (RECOMMANDÉ)"
+            android:textColor="#FFFFFF"
+            android:textStyle="bold"
+            android:backgroundTint="#0F766E"
+            android:layout_marginTop="10dp"
+            android:visibility="gone" />
 
         <Button
             android:id="@+id/btnUninstallApp"

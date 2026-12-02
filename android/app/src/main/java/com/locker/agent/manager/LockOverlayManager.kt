@@ -27,7 +27,9 @@ import android.widget.TextView
 import android.widget.Toast
 import com.locker.agent.LockerApp
 import com.locker.agent.R
+import com.locker.agent.ui.OfflineUnlockPanelHelper
 import com.locker.agent.util.NetworkConfig
+import com.locker.agent.util.OfflineCrypto
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -329,6 +331,19 @@ object LockOverlayManager {
                 verifyPaymentOnServer(appCtx)
             }
 
+            OfflineUnlockPanelHelper.bind(
+                rootView = content,
+                context = appCtx,
+                onUnlocked = { match ->
+                    Toast.makeText(
+                        appCtx,
+                        "✓ Déblocage hors-ligne validé (+${match.leaseHours}h) !",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    LockerPolicyManager(appCtx).unlockDevice()
+                }
+            )
+
             val flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
@@ -448,6 +463,15 @@ object LockOverlayManager {
                         val respBody = resp.body?.string() ?: ""
                         val obj = JSONObject(respBody)
                         val isLocked = obj.optBoolean("is_locked", true)
+                        val leaseExp = obj.optString("lease_expires_at", "")
+                        val leaseRem = if (obj.has("lease_remaining_seconds")) obj.optLong("lease_remaining_seconds", -1L) else -1L
+                        if (!isLocked) {
+                            OfflineCrypto.syncLeaseFromServer(
+                                appCtx,
+                                leaseExp.ifBlank { null },
+                                if (leaseRem >= 0L) leaseRem else null
+                            )
+                        }
                         mainHandler.post {
                             if (!isLocked) {
                                 Toast.makeText(appCtx, "Déverrouillage validé par le serveur !", Toast.LENGTH_LONG).show()

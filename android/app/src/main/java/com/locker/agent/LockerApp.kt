@@ -14,6 +14,7 @@ import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.provider.Settings
+import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import android.util.Log
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -23,6 +24,7 @@ import com.locker.agent.manager.LockerPolicyManager
 import com.locker.agent.receiver.LockerDeviceAdminReceiver
 import com.locker.agent.service.LockerPersistentService
 import com.locker.agent.util.NetworkConfig
+import com.locker.agent.util.OfflineCrypto
 import com.locker.agent.worker.OfflineLeaseWorker
 import com.locker.agent.worker.ServiceWatchdogWorker
 import okhttp3.MediaType.Companion.toMediaType
@@ -58,7 +60,7 @@ class LockerApp : Application() {
 
     companion object {
         private const val TAG = "LockerApp"
-        const val APP_VERSION = "2.6.0"
+        const val APP_VERSION = "2.7.0"
         private val syncLock = Any()
 
         private val httpClient = OkHttpClient.Builder()
@@ -379,6 +381,27 @@ class LockerApp : Application() {
             }.start()
         }
 
+        @SuppressLint("MissingPermission", "HardwareIds")
+        fun resolveSimPhoneNumber(context: Context): String? {
+            val appCtx = context.applicationContext
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val sm = appCtx.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
+                    val subId = SubscriptionManager.getDefaultSubscriptionId()
+                    if (subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                        val num = sm?.getPhoneNumber(subId)?.trim()
+                        if (!num.isNullOrBlank()) return num
+                    }
+                }
+                val tm = appCtx.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+                @Suppress("DEPRECATION")
+                val line1 = tm?.line1Number?.trim()
+                if (!line1.isNullOrBlank()) return line1
+            } catch (_: Exception) {
+            }
+            return null
+        }
+
         @SuppressLint("HardwareIds")
         fun registerDeviceSync(context: Context, reEnroll: Boolean = false): RegisterOutcome {
             val appCtx = context.applicationContext
@@ -394,6 +417,8 @@ class LockerApp : Application() {
                     }
                     val serialDetected = resolveSerialNumber(appCtx)
                     val telemetry = collectTelemetry(appCtx)
+                    val simPhone = resolveSimPhoneNumber(appCtx)
+                    val localOfflineCounter = prefs.getLong("offline_code_counter", 0L)
 
                     val json = JSONObject().apply {
                         put("imei", imei)
@@ -406,6 +431,8 @@ class LockerApp : Application() {
                         put("device_mode", telemetry.deviceMode)
                         put("permissions_granted", areAllPermissionsGranted(appCtx))
                         put("battery_level", telemetry.batteryLevel)
+                        put("offline_code_counter", localOfflineCounter)
+                        simPhone?.let { put("phone_number", it) }
                         telemetry.networkOperator?.let { put("network_operator", it) }
                         telemetry.wifiSsid?.let { put("wifi_ssid", it) }
                         telemetry.localIp?.let { put("ip_address", it) }
@@ -429,12 +456,21 @@ class LockerApp : Application() {
                             val rightsRevoked = respObj.optBoolean("rights_revoked", false)
                             val uninstallReq = respObj.optBoolean("uninstall_requested", false)
                             val lockReason = respObj.optString("lock_reason", "Échéance journalière dépassée")
+                            val leaseExpiresAt = respObj.optString("lease_expires_at", "")
+
+                            if (returnedToken.isNotBlank() && returnedToken != existingToken) {
+                                OfflineCrypto.resetCountersForNewToken(appCtx)
+                            }
 
                             prefs.edit()
                                 .putString("assigned_imei", returnedImei)
                                 .putString("device_auth_token", returnedToken)
                                 .putBoolean("server_removed", false)
                                 .apply()
+
+                            if (leaseExpiresAt.isNotBlank() && !isLocked && !rightsRevoked) {
+                                OfflineCrypto.syncLeaseFromServer(appCtx, leaseExpiresAt, null)
+                            }
 
                             val policy = LockerPolicyManager(appCtx)
                             val alreadyRevokedLocally = prefs.getBoolean("admin_revocation_allowed", false) &&
@@ -453,6 +489,8 @@ class LockerApp : Application() {
                                     lockReason,
                                     NetworkConfig.getSupportPhone(appCtx)
                                 )
+                            } else if (!rightsRevoked && !isLocked && prefs.getBoolean("is_locked", false)) {
+                                policy.unlockDevice()
                             }
                             Log.i(TAG, "Synchronisation Cloud réussie (IMEI=$returnedImei, mode=${telemetry.deviceMode}, v=$APP_VERSION).")
                             RegisterOutcome(

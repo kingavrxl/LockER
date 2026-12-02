@@ -19,8 +19,8 @@ android {
         applicationId = "com.locker.agent"
         minSdk = 26 // Android 8.0+ (compatibilité universelle)
         targetSdk = 34
-        versionCode = 8
-        versionName = "2.6.0"
+        versionCode = 9
+        versionName = "2.7.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

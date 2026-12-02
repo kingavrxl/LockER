@@ -17,6 +17,7 @@ import {
   MessageSquare,
   PackageX,
   Wifi,
+  WifiOff,
   Battery,
   Radio,
   Eye,
@@ -34,6 +35,7 @@ interface FleetTableProps {
   onRevokeDeviceRights: (driver: Driver, device: Device) => void;
   onUninstallDevice: (driver: Driver, device: Device) => void;
   onSendDeviceCommand: (driver: Driver, device: Device, action: RemoteDeviceAction) => void;
+  onOpenOfflineControl: (driver: Driver, device: Device) => void;
   onOpenEditModal: (driver: Driver) => void;
   onDeleteDriver: (driverId: number, name: string) => void;
   onOpenPaymentModal: (driver: Driver) => void;
@@ -51,6 +53,7 @@ export const FleetTable: React.FC<FleetTableProps> = ({
   onRevokeDeviceRights,
   onUninstallDevice,
   onSendDeviceCommand,
+  onOpenOfflineControl,
   onOpenEditModal,
   onDeleteDriver,
   onOpenPaymentModal,
@@ -245,9 +248,9 @@ export const FleetTable: React.FC<FleetTableProps> = ({
                                 </span>
                               )}
 
-                              {dev.app_version && dev.app_version !== '2.6.0' ? (
+                              {dev.app_version && dev.app_version !== '2.7.0' ? (
                                 <span
-                                  title="Mettez à jour cet appareil via /install pour activer toutes les actions distantes v2.6.0"
+                                  title="Mettez à jour cet appareil via /install pour activer toutes les actions distantes & hors-ligne v2.7.0"
                                   className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold"
                                 >
                                   v{dev.app_version} (MàJ /install)
@@ -257,6 +260,16 @@ export const FleetTable: React.FC<FleetTableProps> = ({
                                   v{dev.app_version}
                                 </span>
                               ) : null}
+
+                              {dev.ws_online ? (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                  ● En ligne
+                                </span>
+                              ) : (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                  ● Hors-ligne (SMS/Code)
+                                </span>
+                              )}
                             </div>
                           )}
                         </div>
@@ -421,6 +434,16 @@ export const FleetTable: React.FC<FleetTableProps> = ({
                               >
                                 <RefreshCw className="w-3 h-3" />
                                 <span>Sync</span>
+                              </button>
+
+                              <button
+                                onClick={() => onOpenOfflineControl(driver, dev)}
+                                disabled={loadingActionId === driver.id}
+                                title="Bloquer ou débloquer sans Internet (SMS signé ou Code 9 chiffres)"
+                                className="px-2.5 py-1.5 rounded-xl font-bold transition flex items-center gap-1 border bg-amber-500/20 hover:bg-amber-500/35 text-amber-300 border-amber-500/40 disabled:opacity-50"
+                              >
+                                <WifiOff className="w-3 h-3" />
+                                <span>Hors-Ligne</span>
                               </button>
 
                               <button

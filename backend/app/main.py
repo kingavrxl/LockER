@@ -1,4 +1,5 @@
 import html
+import json
 import logging
 import os
 import secrets
@@ -45,6 +46,8 @@ async def lifespan(app: FastAPI):
                     ("permissions_granted", "BOOLEAN DEFAULT FALSE"),
                     ("rights_revoked", "BOOLEAN DEFAULT FALSE"),
                     ("uninstall_requested", "BOOLEAN DEFAULT FALSE"),
+                    ("sim_phone_number", "VARCHAR(50)"),
+                    ("offline_counter", "INTEGER DEFAULT 0"),
                 ]
                 for col_name, col_def in migrations:
                     try:
@@ -130,10 +133,18 @@ async def device_websocket_endpoint(
             await websocket.send_json(cmd)
 
         while True:
-            # Réception du heartbeat / ping applicatif et keepalive périodique
-            data = await websocket.receive_text()
+            # Timeout 35s (l'agent ping toutes les 20s) pour purger rapidement les sockets zombies
+            data = await asyncio.wait_for(websocket.receive_text(), timeout=35.0)
+            CloudPushHub.touch_socket(canonical_imei)
+            try:
+                msg = json.loads(data)
+                if isinstance(msg, dict) and msg.get("type") == "cmd_ack" and msg.get("command_id") is not None:
+                    CloudPushHub.ack_command(int(msg["command_id"]))
+                    continue
+            except Exception:
+                pass
             await websocket.send_json({"status": "ack", "imei": canonical_imei})
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, asyncio.TimeoutError):
         await CloudPushHub.unregister_socket(canonical_imei, websocket)
     except Exception as e:
         logger.warning(f"Erreur WebSocket {canonical_imei}: {e}")
