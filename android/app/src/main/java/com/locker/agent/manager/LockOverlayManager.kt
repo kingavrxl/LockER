@@ -465,6 +465,12 @@ object LockOverlayManager {
                         val isLocked = obj.optBoolean("is_locked", true)
                         val leaseExp = obj.optString("lease_expires_at", "")
                         val leaseRem = if (obj.has("lease_remaining_seconds")) obj.optLong("lease_remaining_seconds", -1L) else -1L
+                        val returnedImei = obj.optString("imei", "")
+                        val returnedToken = obj.optString("auth_token", "")
+                        val editor = prefs.edit().putBoolean("server_removed", false)
+                        if (returnedImei.isNotBlank()) editor.putString("assigned_imei", returnedImei)
+                        if (returnedToken.isNotBlank()) editor.putString("device_auth_token", returnedToken)
+                        editor.apply()
                         if (!isLocked) {
                             OfflineCrypto.syncLeaseFromServer(
                                 appCtx,
@@ -476,6 +482,7 @@ object LockOverlayManager {
                             if (!isLocked) {
                                 Toast.makeText(appCtx, "Déverrouillage validé par le serveur !", Toast.LENGTH_LONG).show()
                                 LockerPolicyManager(appCtx).unlockDevice()
+                                com.locker.agent.service.LockerPersistentService.reconnect(appCtx)
                             } else {
                                 Toast.makeText(appCtx, "Terminal toujours bloqué sur le serveur.", Toast.LENGTH_SHORT).show()
                             }

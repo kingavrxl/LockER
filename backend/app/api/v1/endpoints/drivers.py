@@ -10,6 +10,7 @@ from app.models.payment import Payment
 from app.models.audit_log import AuditLog
 from app.models.payment_schedule import PaymentScheduleRule
 from app.schemas.driver import DriverCreate, DriverOut, DriverUpdate
+from app.api.v1.endpoints.devices import record_deleted_device_tombstones
 
 router = APIRouter(prefix="/drivers", tags=["Drivers"])
 
@@ -99,6 +100,10 @@ async def delete_driver(
         .where(AuditLog.driver_id == driver_id)
         .values(driver_id=None)
     )
+    dev_res = await db.execute(select(Device).where(Device.driver_id == driver_id))
+    for dev in dev_res.scalars().all():
+        await record_deleted_device_tombstones(db, dev.imei, dev.serial_number)
+
     await db.execute(delete(Payment).where(Payment.driver_id == driver_id))
     await db.execute(delete(Device).where(Device.driver_id == driver_id))
 

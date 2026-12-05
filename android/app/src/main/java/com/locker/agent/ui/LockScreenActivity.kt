@@ -240,6 +240,12 @@ class LockScreenActivity : Activity() {
                             val isLocked = respJson.optBoolean("is_locked", true)
                             val leaseExp = respJson.optString("lease_expires_at", "")
                             val leaseRem = if (respJson.has("lease_remaining_seconds")) respJson.optLong("lease_remaining_seconds", -1L) else -1L
+                            val returnedImei = respJson.optString("imei", "")
+                            val returnedToken = respJson.optString("auth_token", "")
+                            val editor = prefs.edit().putBoolean("server_removed", false)
+                            if (returnedImei.isNotBlank()) editor.putString("assigned_imei", returnedImei)
+                            if (returnedToken.isNotBlank()) editor.putString("device_auth_token", returnedToken)
+                            editor.apply()
                             if (!isLocked) {
                                 OfflineCrypto.syncLeaseFromServer(
                                     this@LockScreenActivity,
@@ -251,6 +257,7 @@ class LockScreenActivity : Activity() {
                                 if (!isLocked) {
                                     Toast.makeText(this@LockScreenActivity, "Déverrouillage validé par le serveur !", Toast.LENGTH_LONG).show()
                                     LockerPolicyManager(this@LockScreenActivity).unlockDevice()
+                                    com.locker.agent.service.LockerPersistentService.reconnect(this@LockScreenActivity)
                                     performUnlock()
                                 } else {
                                     Toast.makeText(this@LockScreenActivity, "Ce terminal est toujours marqué comme bloqué sur le serveur.", Toast.LENGTH_LONG).show()

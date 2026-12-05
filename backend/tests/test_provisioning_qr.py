@@ -317,9 +317,16 @@ class ProvisioningQRTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(re_enroll_res.json()["rights_revoked"])
                 self.assertFalse(re_enroll_res.json()["uninstall_requested"])
 
-                # Suppression conducteur 1 puis ré-enrôlement propre du même appareil
+                # Suppression conducteur 1 puis vérification anti-résurrection via heartbeat, puis ré-enrôlement explicite
                 del_res = await ac.delete(f"/api/v1/drivers/{d1['driver_id']}", headers=headers)
                 self.assertEqual(del_res.status_code, 200)
+
+                hb_deleted = await ac.post("/api/v1/devices/heartbeat", json={
+                    "imei": "aa1112345678",
+                    "android_id": "aa1112345678",
+                    "battery_level": 75,
+                })
+                self.assertEqual(hb_deleted.status_code, 404)
 
                 re_reg = await ac.post("/api/v1/devices/register", json={
                     "imei": "aa1112345678",
@@ -329,6 +336,90 @@ class ProvisioningQRTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(re_reg.status_code, 200)
                 self.assertIsNotNone(re_reg.json()["driver_id"])
                 self.assertNotEqual(re_reg.json()["driver_id"], d1["driver_id"])
+        finally:
+            if prev_override is not None:
+                app.dependency_overrides[get_db] = prev_override
+            else:
+                app.dependency_overrides.pop(get_db, None)
+            await eng.dispose()
+
+    async def test_heartbeat_auto_recovery_after_db_reset_and_lockscreen_unlock(self):
+        """Vérifie la récupération automatique après perte de base : service actif -> UP_TO_DATE, écran bloqué -> LOCKED puis déblocage."""
+        eng = create_async_engine(
+            "sqlite+aiosqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Sess = async_sessionmaker(bind=eng, class_=AsyncSession, expire_on_commit=False)
+
+        async def override_db():
+            async with Sess() as session:
+                yield session
+
+        prev_override = app.dependency_overrides.get(get_db)
+        app.dependency_overrides[get_db] = override_db
+        try:
+            async with eng.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+
+            headers = {"X-API-Key": settings.ADMIN_SECRET_KEY}
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="https://locker-2nuk.onrender.com") as ac:
+                # 1. Service actif en arrière-plan sur une base réinitialisée -> réapparaît UP_TO_DATE avec son token
+                hb_active = await ac.post("/api/v1/devices/heartbeat", json={
+                    "imei": "352965710111222",
+                    "android_id": "androidid_active_01",
+                    "device_token": "old_device_token_0123456789abcdef",
+                    "app_version": "2.7.0",
+                    "device_mode": "DEVICE_OWNER",
+                    "battery_level": 88,
+                })
+                self.assertEqual(hb_active.status_code, 200)
+                hb_active_json = hb_active.json()
+                self.assertFalse(hb_active_json["is_locked"])
+                self.assertEqual(hb_active_json["auth_token"], "old_device_token_0123456789abcdef")
+
+                # 2. Écran de verrouillage (bouton "Vérifier le paiement" : sans battery_level/device_mode/app_version) -> réapparaît LOCKED
+                hb_locked_tap1 = await ac.post("/api/v1/devices/heartbeat", json={
+                    "imei": "352965710333444",
+                    "android_id": "androidid_locked_02",
+                    "device_token": "",
+                })
+                self.assertEqual(hb_locked_tap1.status_code, 200)
+                self.assertTrue(hb_locked_tap1.json()["is_locked"])
+
+                devs = await ac.get("/api/v1/devices", headers=headers)
+                self.assertEqual(devs.status_code, 200)
+                locked_dev = next(d for d in devs.json() if d["imei"] == "352965710333444")
+                self.assertTrue(locked_dev["is_locked"])
+
+                # 3. L'administrateur débloque le téléphone depuis le Dashboard
+                unblk = await ac.post(
+                    f"/api/v1/unblock/{locked_dev['driver_id']}",
+                    json={"reason": "Déblocage post-récupération"},
+                    headers=headers,
+                )
+                self.assertEqual(unblk.status_code, 200)
+
+                # 4. 2e clic sur "Vérifier le paiement" -> renvoie is_locked=False (déverrouillage immédiat)
+                hb_locked_tap2 = await ac.post("/api/v1/devices/heartbeat", json={
+                    "imei": "352965710333444",
+                    "android_id": "androidid_locked_02",
+                    "device_token": "",
+                })
+                self.assertEqual(hb_locked_tap2.status_code, 200)
+                self.assertFalse(hb_locked_tap2.json()["is_locked"])
+
+                # 5. Purge-all bloque le heartbeat jusqu'à activation explicite de recovery-mode
+                purge = await ac.delete("/api/v1/devices/purge-all", headers=headers)
+                self.assertEqual(purge.status_code, 200)
+                hb_purged = await ac.post("/api/v1/devices/heartbeat", json={"imei": "352965710999777", "battery_level": 50})
+                self.assertEqual(hb_purged.status_code, 404)
+
+                rec_mode = await ac.post("/api/v1/devices/recovery-mode", headers=headers)
+                self.assertEqual(rec_mode.status_code, 200)
+                hb_after_rec = await ac.post("/api/v1/devices/heartbeat", json={"imei": "352965710999777", "battery_level": 50})
+                self.assertEqual(hb_after_rec.status_code, 200)
+                self.assertFalse(hb_after_rec.json()["is_locked"])
         finally:
             if prev_override is not None:
                 app.dependency_overrides[get_db] = prev_override

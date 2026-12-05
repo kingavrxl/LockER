@@ -100,6 +100,13 @@ export function App() {
   const [tempApiUrl, setTempApiUrl] = useState(apiUrl);
   const [tempApiKey, setTempApiKey] = useState(getAdminApiKey);
   const [isApiOnline, setIsApiOnline] = useState<boolean | null>(null);
+  const [dbHealth, setDbHealth] = useState<{
+    database?: string;
+    database_dialect?: string;
+    database_persistent?: boolean;
+    database_connected?: boolean;
+  } | null>(null);
+  const [isEnablingRecovery, setIsEnablingRecovery] = useState(false);
 
   // Edit form state
   const [editForm, setEditForm] = useState({
@@ -119,10 +126,11 @@ export function App() {
   const fetchData = async () => {
     try {
       const cleanUrl = apiUrl.replace(/\/$/, '');
-      const [driversRes, devicesRes, auditRes] = await Promise.all([
+      const [driversRes, devicesRes, auditRes, healthRes] = await Promise.all([
         secureFetch(`${cleanUrl}/api/v1/drivers`),
         secureFetch(`${cleanUrl}/api/v1/devices`),
-        secureFetch(`${cleanUrl}/api/v1/lockybee/audit`).catch(() => null)
+        secureFetch(`${cleanUrl}/api/v1/lockybee/audit`).catch(() => null),
+        fetch(`${cleanUrl}/health`).catch(() => null)
       ]);
 
       if (driversRes.ok) {
@@ -149,6 +157,11 @@ export function App() {
         if (auditData.security_score) {
           setSecurityScore(auditData.security_score);
         }
+      }
+
+      if (healthRes && healthRes.ok) {
+        const healthData = await healthRes.json().catch(() => null);
+        if (healthData) setDbHealth(healthData);
       }
     } catch {
       setIsApiOnline(false);
@@ -370,6 +383,26 @@ export function App() {
     }
   };
 
+  const handleEnableRecoveryMode = async () => {
+    setIsEnablingRecovery(true);
+    const cleanUrl = apiUrl.replace(/\/$/, '');
+    try {
+      const res = await secureFetch(`${cleanUrl}/api/v1/devices/recovery-mode`, {
+        method: 'POST'
+      });
+      if (res.ok) {
+        showToast("Mode récupération activé : les téléphones actifs qui contactent le serveur vont réapparaître.", "info");
+        fetchData();
+      } else {
+        showToast("Impossible d'activer la récupération.", "error");
+      }
+    } catch {
+      showToast("Erreur réseau lors de l'activation de la récupération.", "error");
+    } finally {
+      setIsEnablingRecovery(false);
+    }
+  };
+
   // Quick stats
   const totalEnrolled = drivers.length;
   const activeCount = drivers.filter((d) => d.current_status === 'UP_TO_DATE').length;
@@ -421,6 +454,52 @@ export function App() {
         {/* ================= SECTION 1: TABLEAU DE BORD (DASHBOARD) ================= */}
         {activeSection === 'dashboard' && (
           <div className="space-y-8 animate-fadeIn">
+
+            {dbHealth && dbHealth.database_persistent === false && (
+              <div className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+                isDark
+                  ? 'bg-rose-950/50 border-rose-500/40 text-rose-200'
+                  : 'bg-rose-50 border-rose-300 text-rose-900'
+              }`}>
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-extrabold">Base de données éphémère détectée ({dbHealth.database || 'SQLite'})</div>
+                    <p className="opacity-90 mt-0.5">
+                      Sur Render, le disque local est effacé à chaque déploiement ou redémarrage. Configurez la variable d’environnement <code>DATABASE_URL</code> vers un PostgreSQL cloud persistant pour ne plus jamais perdre vos téléphones enrôlés.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {isApiOnline && drivers.length === 0 && (
+              <div className={`p-5 rounded-2xl border flex flex-col md:flex-row md:items-center justify-between gap-4 text-xs ${
+                isDark
+                  ? 'bg-amber-950/30 border-amber-500/35 text-amber-100'
+                  : 'bg-amber-50 border-amber-300 text-amber-900'
+              }`}>
+                <div className="space-y-1">
+                  <div className="font-extrabold text-sm flex items-center gap-2">
+                    <Smartphone className="w-4 h-4 text-amber-400" />
+                    <span>Aucun téléphone enregistré actuellement — Récupération de flotte</span>
+                  </div>
+                  <p className="opacity-90 leading-relaxed">
+                    • <b>Téléphones actifs en ligne :</b> ils réapparaissent automatiquement dès leur prochain contact.<br />
+                    • <b>Téléphone bloqué en main :</b> connectez-le au Wi-Fi/4G, appuyez sur <b>« VÉRIFIER LE PAIEMENT (DÉBLOQUER) »</b> pour le faire réapparaître ici en statut <i>Bloqué</i>, cliquez sur <b>Débloquer</b>, puis réappuyez sur <b>« VÉRIFIER LE PAIEMENT »</b>.<br />
+                    • <b>Téléphone débloqué dont la synchro s’était arrêtée :</b> ouvrez simplement l’app <b>LockER Agent</b> sur le téléphone.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isEnablingRecovery}
+                  onClick={handleEnableRecoveryMode}
+                  className="px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-60 text-white font-bold text-xs shrink-0 transition"
+                >
+                  {isEnablingRecovery ? 'Activation...' : 'Réactiver l’auto-récupération'}
+                </button>
+              </div>
+            )}
             
             {/* Hero Quick Action Banner */}
             <div className={`p-6 sm:p-8 rounded-3xl border shadow-2xl flex flex-col md:flex-row items-center justify-between gap-6 relative overflow-hidden ${

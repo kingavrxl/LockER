@@ -500,12 +500,15 @@ class LockerPersistentService : Service() {
                                         }
                                     }
                                 } else if (response.code == 404) {
-                                    Log.w(TAG, "Terminal supprimé côté serveur (404). Attente de ré-enrôlement.")
-                                    prefs.edit()
+                                    val isCurrentlyLocked = prefs.getBoolean("is_locked", false)
+                                    Log.w(TAG, "Terminal supprimé côté serveur (404). Locked=$isCurrentlyLocked")
+                                    val editor = prefs.edit()
                                         .remove("device_auth_token")
                                         .remove("assigned_imei")
-                                        .putBoolean("server_removed", true)
-                                        .apply()
+                                    if (!isCurrentlyLocked) {
+                                        editor.putBoolean("server_removed", true)
+                                    }
+                                    editor.apply()
                                     activeWebSocket?.close(1000, "Device removed")
                                     updateWsState(false)
                                 }

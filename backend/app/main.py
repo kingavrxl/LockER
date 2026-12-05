@@ -13,10 +13,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select, text
 
 from app.core.config import settings
-from app.core.database import engine, Base, AsyncSessionLocal
+from app.core.database import engine, Base, AsyncSessionLocal, is_sqlite
 from app.models.device import Device
 from app.models.device_command import DeviceCommand
 from app.models.payment_schedule import PaymentScheduleRule
+from app.models.system_flag import SystemState, DeletedDeviceTombstone
 from app.api.v1.endpoints import drivers, devices, lock, webhooks, lockybee, rules, provisioning
 from app.api.v1.endpoints.devices import resolve_target_device
 from app.services.cloud_push_hub import CloudPushHub
@@ -168,12 +169,23 @@ async def api_root():
 
 @app.get("/health", tags=["Health"])
 async def health_check():
+    db_ok = False
+    try:
+        async with AsyncSessionLocal() as session:
+            await asyncio.wait_for(session.execute(text("SELECT 1")), timeout=3.0)
+        db_ok = True
+    except Exception as exc:
+        logger.warning(f"Healthcheck DB error: {exc}")
+
     return {
-        "status": "healthy",
+        "status": "healthy" if db_ok else "degraded",
         "service": settings.PROJECT_NAME,
         "region": "Bénin (XOF)",
         "cloud_mode": "NATIVE_CLOUD_PUSH_WEBSOCKET",
-        "database": "POSTGRESQL_CLOUD"
+        "database": "POSTGRESQL_CLOUD" if not is_sqlite else "SQLITE_EPHEMERAL",
+        "database_dialect": engine.dialect.name,
+        "database_persistent": not is_sqlite,
+        "database_connected": db_ok,
     }
 
 

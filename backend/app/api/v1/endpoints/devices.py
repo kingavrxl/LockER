@@ -17,6 +17,7 @@ from app.models.driver import Driver, PaymentStatusEnum
 from app.models.payment import Payment
 from app.models.audit_log import AuditLog
 from app.models.payment_schedule import PaymentScheduleRule
+from app.models.system_flag import SystemState, DeletedDeviceTombstone
 from app.schemas.device import DeviceRegisterRequest, DeviceHeartbeatRequest, DeviceOut
 from app.services.cloud_push_hub import CloudPushHub
 from app.services.lock_service import LockService
@@ -124,6 +125,8 @@ async def _create_driver_for_device(
     driver_name: Optional[str] = None,
     driver_phone: Optional[str] = None,
     vehicle_plate: Optional[str] = None,
+    initial_status: PaymentStatusEnum = PaymentStatusEnum.UP_TO_DATE,
+    recovered: bool = False,
 ) -> Driver:
     driver_count_res = await db.execute(select(Driver.id))
     num = len(driver_count_res.scalars().all()) + 1
@@ -144,7 +147,8 @@ async def _create_driver_for_device(
         suffix = hashlib.sha256(f"{clean_imei}:{attempt}:{secrets.token_hex(2)}".encode()).hexdigest()[:4].upper()
         candidate_phone = f"{base_phone[:38]}-{suffix}"
 
-    clean_name = (driver_name or "").strip()[:150] or f"Conducteur {num}"
+    default_prefix = "Terminal récupéré" if recovered else "Conducteur"
+    clean_name = (driver_name or "").strip()[:150] or f"{default_prefix} {num}"
     clean_plate = (vehicle_plate or "").strip()[:50] or f"RB-{clean_imei[-4:] if len(clean_imei) >= 4 else '0000'}-Benin"
 
     new_driver = Driver(
@@ -152,12 +156,57 @@ async def _create_driver_for_device(
         phone_number=candidate_phone,
         vehicle_plate=clean_plate,
         daily_rate_xof=settings.DAILY_PAYMENT_AMOUNT_XOF,
-        current_status=PaymentStatusEnum.UP_TO_DATE,
-        consecutive_overdue_days=0,
+        current_status=initial_status,
+        consecutive_overdue_days=3 if initial_status == PaymentStatusEnum.LOCKED else 0,
     )
     db.add(new_driver)
     await db.flush()
     return new_driver
+
+
+def _collect_hw_candidates(*values: Optional[str]) -> List[str]:
+    seen: set[str] = set()
+    out: List[str] = []
+    for val in values:
+        if not _is_valid_hw_candidate(val):
+            continue
+        clean = val.strip()[:100]
+        if clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+async def is_purge_block_active(db: AsyncSession) -> bool:
+    res = await db.execute(select(SystemState).where(SystemState.key == "purge_all_block_heartbeat"))
+    flag = res.scalars().first()
+    return bool(flag and flag.value == "true")
+
+
+async def is_device_tombstoned(db: AsyncSession, candidates: List[str]) -> bool:
+    if not candidates:
+        return False
+    res = await db.execute(
+        select(DeletedDeviceTombstone).where(DeletedDeviceTombstone.identifier.in_(candidates))
+    )
+    return res.scalars().first() is not None
+
+
+async def record_deleted_device_tombstones(db: AsyncSession, *identifiers: Optional[str]) -> None:
+    now = _naive_utcnow()
+    for ident in _collect_hw_candidates(*identifiers):
+        if ident.upper().startswith("SN_"):
+            continue
+        await db.merge(DeletedDeviceTombstone(identifier=ident, deleted_at=now))
+
+
+async def clear_deleted_device_tombstones(db: AsyncSession, *identifiers: Optional[str]) -> None:
+    candidates = _collect_hw_candidates(*identifiers)
+    if not candidates:
+        return
+    await db.execute(
+        delete(DeletedDeviceTombstone).where(DeletedDeviceTombstone.identifier.in_(candidates))
+    )
 
 
 class DeviceCommandRequest(BaseModel):
@@ -332,6 +381,7 @@ async def register_device(
 
     device = await resolve_target_device(db, clean_imei, payload.android_id, payload.serial_number)
     resolved_ip = _extract_client_ip(request, payload.ip_address)
+    await clear_deleted_device_tombstones(db, clean_imei, payload.android_id, payload.serial_number)
 
     now = _naive_utcnow()
     default_lease = now + timedelta(hours=settings.OFFLINE_GRACE_PERIOD_HOURS)
@@ -451,39 +501,132 @@ async def device_heartbeat(
     resolved_ip = _extract_client_ip(request, payload.ip_address)
 
     if not device:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Terminal non enregistré ou supprimé. Enregistrement via /register requis.",
+        if not _is_valid_hw_candidate(clean_imei):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Identifiant matériel invalide ou non reconnu.",
+            )
+
+        candidates = _collect_hw_candidates(clean_imei, payload.android_id, payload.serial_number)
+        if await is_purge_block_active(db) or await is_device_tombstoned(db, candidates):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Terminal non enregistré ou supprimé. Enregistrement via /register requis.",
+            )
+
+        # Auto-récupération sûre après réinitialisation/perte de base serveur :
+        # - Depuis l'écran de verrouillage (absence de télémétrie batterie/mode/version), ré-enrôler en statut LOCKED
+        #   afin que l'administrateur le voie immédiatement dans le Dashboard et puisse cliquer sur Débloquer.
+        # - Depuis le service d'arrière-plan actif, ré-enrôler en UP_TO_DATE avec ses dernières coordonnées GPS/réseau.
+        is_lock_screen_probe = (
+            payload.battery_level is None
+            and payload.device_mode is None
+            and payload.app_version is None
         )
+        initial_status = PaymentStatusEnum.LOCKED if is_lock_screen_probe else PaymentStatusEnum.UP_TO_DATE
+        initial_locked = bool(is_lock_screen_probe)
+        initial_reason = (
+            "Terminal récupéré après réinitialisation serveur — déblocage admin requis"
+            if is_lock_screen_probe
+            else None
+        )
+        initial_lease = now if initial_locked else (now + timedelta(hours=settings.OFFLINE_GRACE_PERIOD_HOURS))
 
-    # Vérification d'authentification sur appareil existant
-    if device.auth_token and payload.device_token:
-        if not secrets.compare_digest(payload.device_token, device.auth_token) and not secrets.compare_digest(payload.device_token, settings.ADMIN_SECRET_KEY):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Jeton de heartbeat matériel invalide.")
+        candidate_token = (payload.device_token or "").strip()
+        chosen_token = secrets.token_hex(32)
+        if (
+            len(candidate_token) >= 16
+            and not secrets.compare_digest(candidate_token, settings.ADMIN_SECRET_KEY)
+        ):
+            tok_res = await db.execute(select(Device).where(Device.auth_token == candidate_token[:128]))
+            if not tok_res.scalars().first():
+                chosen_token = candidate_token[:128]
 
-    device.last_heartbeat = now
-    if payload.app_version:
-        device.app_version = payload.app_version
-    if payload.device_mode:
-        device.device_mode = payload.device_mode
-    if payload.permissions_granted is not None:
-        device.permissions_granted = payload.permissions_granted
-    if payload.latitude is not None:
-        device.latitude = payload.latitude
-    if payload.longitude is not None:
-        device.longitude = payload.longitude
-    if payload.battery_level is not None:
-        device.battery_level = payload.battery_level
-    if resolved_ip:
-        device.ip_address = resolved_ip
-    if payload.network_operator:
-        device.network_operator = payload.network_operator
-    if payload.wifi_ssid:
-        device.wifi_ssid = payload.wifi_ssid
-    if payload.phone_number and payload.phone_number.strip():
-        device.sim_phone_number = payload.phone_number.strip()[:50]
-    if payload.offline_code_counter is not None:
-        device.offline_counter = max(int(device.offline_counter or 0), int(payload.offline_code_counter))
+        try:
+            recovered_driver = await _create_driver_for_device(
+                db,
+                clean_imei,
+                driver_phone=payload.phone_number,
+                initial_status=initial_status,
+                recovered=True,
+            )
+            unique_sn = await _resolve_unique_serial(db, payload.serial_number or payload.android_id, clean_imei)
+            device = Device(
+                driver_id=recovered_driver.id,
+                imei=clean_imei,
+                serial_number=unique_sn,
+                model="Smartphone Android (Récupéré)",
+                auth_token=chosen_token,
+                app_version=payload.app_version or settings.LATEST_ANDROID_VERSION,
+                device_mode=payload.device_mode or "STANDARD",
+                permissions_granted=bool(payload.permissions_granted) if payload.permissions_granted is not None else False,
+                rights_revoked=False,
+                is_locked=initial_locked,
+                lock_reason=initial_reason,
+                locked_at=now if initial_locked else None,
+                last_heartbeat=now,
+                lease_expires_at=initial_lease,
+                sim_phone_number=payload.phone_number.strip()[:50] if payload.phone_number and payload.phone_number.strip() else None,
+                offline_counter=max(0, int(payload.offline_code_counter or 0)),
+                latitude=payload.latitude,
+                longitude=payload.longitude,
+                ip_address=resolved_ip,
+                network_operator=payload.network_operator,
+                wifi_ssid=payload.wifi_ssid,
+                battery_level=payload.battery_level if payload.battery_level is not None else 100,
+            )
+            db.add(device)
+            db.add(
+                AuditLog(
+                    driver_id=recovered_driver.id,
+                    device_imei=clean_imei,
+                    action="HEARTBEAT_AUTO_RECOVERY",
+                    performed_by="RECOVERY_ENGINE",
+                    ip_address=resolved_ip,
+                    details=(
+                        f"Ré-enrôlement automatique via heartbeat "
+                        f"({'écran de verrouillage -> LOCKED' if is_lock_screen_probe else 'service actif -> UP_TO_DATE'})"
+                    ),
+                )
+            )
+            await db.flush()
+        except IntegrityError:
+            await db.rollback()
+            device = await resolve_target_device(db, clean_imei, payload.android_id, payload.serial_number)
+            if not device:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Conflit de récupération matérielle. Veuillez réessayer.",
+                )
+    else:
+        # Vérification d'authentification sur appareil existant
+        if device.auth_token and payload.device_token:
+            if not secrets.compare_digest(payload.device_token, device.auth_token) and not secrets.compare_digest(payload.device_token, settings.ADMIN_SECRET_KEY):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Jeton de heartbeat matériel invalide.")
+
+        device.last_heartbeat = now
+        if payload.app_version:
+            device.app_version = payload.app_version
+        if payload.device_mode:
+            device.device_mode = payload.device_mode
+        if payload.permissions_granted is not None:
+            device.permissions_granted = payload.permissions_granted
+        if payload.latitude is not None:
+            device.latitude = payload.latitude
+        if payload.longitude is not None:
+            device.longitude = payload.longitude
+        if payload.battery_level is not None:
+            device.battery_level = payload.battery_level
+        if resolved_ip:
+            device.ip_address = resolved_ip
+        if payload.network_operator:
+            device.network_operator = payload.network_operator
+        if payload.wifi_ssid:
+            device.wifi_ssid = payload.wifi_ssid
+        if payload.phone_number and payload.phone_number.strip():
+            device.sim_phone_number = payload.phone_number.strip()[:50]
+        if payload.offline_code_counter is not None:
+            device.offline_counter = max(int(device.offline_counter or 0), int(payload.offline_code_counter))
 
     pending_commands = await LockService.consume_pending_commands(db, device.imei)
     lease_remaining_seconds = await _sync_device_lease_and_remaining(db, device, now)
@@ -662,6 +805,7 @@ async def purge_all_enrollments(
     deleted_payments = (await db.execute(delete(Payment))).rowcount or 0
     deleted_devices = (await db.execute(delete(Device))).rowcount or 0
     deleted_drivers = (await db.execute(delete(Driver))).rowcount or 0
+    await db.merge(SystemState(key="purge_all_block_heartbeat", value="true", updated_at=_naive_utcnow()))
     await db.commit()
     return {
         "status": "purged",
@@ -672,6 +816,25 @@ async def purge_all_enrollments(
             "devices": deleted_devices,
             "drivers": deleted_drivers,
         },
+    }
+
+
+@router.post("/recovery-mode")
+async def enable_fleet_recovery_mode(
+    db: AsyncSession = Depends(get_db),
+    admin_token: str = Depends(verify_admin_api_key)
+):
+    """
+    Réactive l'auto-récupération via heartbeat pour tous les terminaux existants
+    (lève le blocage suite à purge-all ou suppression individuelle).
+    """
+    await db.merge(SystemState(key="purge_all_block_heartbeat", value="false", updated_at=_naive_utcnow()))
+    cleared_tombstones = (await db.execute(delete(DeletedDeviceTombstone))).rowcount or 0
+    await db.commit()
+    return {
+        "status": "recovery_enabled",
+        "cleared_tombstones": cleared_tombstones,
+        "message": "Récupération automatique de la flotte activée.",
     }
 
 
